@@ -14,13 +14,13 @@ An end-to-end **Edge-AI Road Hazard Detection, Live Telemetry, & Civic Dispatch 
 
 ## ✨ Key Capabilities
 
-1. **Real-Time 30 FPS Mobile Live Streaming (`mobile_app/`)**
-   - Streams live camera frames (`YUV420` → `JPEG` in background Isolate) over WebSockets (`/ws/stream/ingest/{bus_id}`) with live GPS geotagging (`lat`, `lng`, `speed`).
+1. **Low-Latency Mobile Live Streaming (`mobile_app/`)**
+   - Streams medium-resolution camera frames (`YUV420` → `JPEG` in a background isolate) over WebSockets (`/ws/stream/ingest/{bus_id}`) with live GPS geotagging (`lat`, `lng`, `speed`).
    - Supports both **4G/5G Mobile Networks** (via public HTTPS/WSS tunnel in `start_public_hub.sh`) and **Local Wi-Fi** without needing the same network.
    - Continuous streaming mode with zero local video storage overhead.
 
 2. **Decoupled YOLOv11 Edge Inference (`app.py`)**
-   - Non-blocking 30 FPS video relay (`/ws/stream/view/{bus_id}`) paired with a continuous background YOLOv11 inference worker (`best.pt`).
+   - Forwards camera JPEGs unchanged to viewers while a background worker analyzes sampled frames from the latest image (`best.pt`); video-relay FPS and actual model-inference FPS are reported separately.
    - Automatically captures **4-frame geotagged proof sets** whenever potholes with confidence `>= 0.50` are detected and files a complaint into the Supervision queue.
 
 3. **Operations Web Dashboard (`index.html`, `scripts/`, `styles/`)**
@@ -34,8 +34,8 @@ An end-to-end **Edge-AI Road Hazard Detection, Live Telemetry, & Civic Dispatch 
 - **AI / Computer Vision**: Ultralytics YOLOv11 (`best.pt`), PyTorch, OpenCV, Pillow
 - **Backend**: FastAPI, Uvicorn, WebSockets, ReportLab (PDF), SMTP
 - **Frontend**: Vanilla JS SPA (`scripts/`, `styles/`), Lucide Icons
-- **Mobile App**: Flutter (`camera`, `geolocator`, `image`, `image_picker`, `http`)
-- **Streaming Gateway**: WebSockets + optional MediaMTX (`mediamtx/`)
+- **Mobile App**: Flutter (`flutter_webrtc`, `geolocator`, `image_picker`, `http`)
+- **Streaming Gateway**: MediaMTX WHIP/WHEP over WebRTC with an RTSP source for YOLO
 
 ---
 
@@ -54,15 +54,16 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Run locally:
+Run locally (start MediaMTX in one terminal and the API in another):
 ```bash
+./mediamtx/mediamtx ./mediamtx/mediamtx.yml
 ./venv/bin/uvicorn app:app --host 0.0.0.0 --port 8000
 ```
-Or launch with a public HTTPS/WSS tunnel (for 4G/5G mobile streaming):
+For the tunnel deployment, MediaMTX and FastAPI start together:
 ```bash
-./start_public_hub.sh
+MEDIAMTX_PUBLIC_HOST=<public-ip-or-dns> ./start_public_hub.sh
 ```
-Open the printed URL (or `http://localhost:8000`) in your browser.
+Open the printed URL in the browser and set the same URL in the mobile app's **Server URL** field. The HTTPS tunnel carries WHIP/WHEP signaling; the phone and browser send WebRTC media directly to MediaMTX. Forward inbound **UDP 8189** and **TCP 8189** to the server and set `MEDIAMTX_PUBLIC_HOST` to the public address. RTSP port 8554 is used locally by the backend and should not be exposed publicly.
 
 ### 3. Mobile App Setup (Android APK)
 A release APK can be built from `mobile_app/`:
@@ -71,7 +72,7 @@ cd mobile_app
 flutter pub get
 flutter build apk --release
 ```
-Install `mobile_app/build/app/outputs/flutter-apk/app-release.apk` on your Android phone, open **Settings**, paste your server URL (e.g., `https://<your-tunnel>.lhr.life` or `http://<PC-IP>:8000`), select a Bus node, and start streaming.
+Install `mobile_app/build/app/outputs/flutter-apk/app-release.apk` on your Android phone, open **Settings**, paste your server URL (e.g., `https://<your-tunnel>.lhr.life` or `http://<PC-IP>:8000`), select a Bus node, and start streaming. The phone publishes H.264 video; MediaMTX relays it to the dashboard and YOLO reads the same stream through RTSP.
 
 ---
 
@@ -79,10 +80,10 @@ Install `mobile_app/build/app/outputs/flutter-apk/app-release.apk` on your Andro
 
 ```text
 MDC-Project/
-├── app.py                  # FastAPI server, 30 FPS WebSockets, YOLOv11 worker, APIs
+├── app.py                  # FastAPI server, MediaMTX signaling proxy, RTSP YOLO worker, APIs
 ├── pdf_service.py          # Digitally signed ReportLab PDF complaint generator
 ├── email_service.py        # SMTP configuration & civic authority email dispatch
-├── start_public_hub.sh     # Starts Uvicorn + public HTTPS/WSS tunnel
+├── start_public_hub.sh     # Starts MediaMTX, Uvicorn + public HTTPS tunnel
 ├── index.html              # Operations Dashboard SPA
 ├── scripts/                # Modular dashboard views & DataLayer
 ├── styles/                 # Dashboard styling

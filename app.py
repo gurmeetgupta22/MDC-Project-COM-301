@@ -2,7 +2,7 @@
 NAGARDRISTHI — AI Road Intelligence & Operations Platform
 =========================================================
 FastAPI Backend with:
-- MediaMTX RTSP / WebRTC Stream Registry & Monitoring
+- MediaMTX WHIP/WHEP signaling proxy and RTSP-fed YOLO inference
 - Geotagged Mobile Video Upload & Dashcam Inference
 - Automated 4-Frame Proof Collection for Potholes (> 0.50 risk score)
 - Automatic Complaint Filing & Civic Routing
@@ -19,17 +19,23 @@ import base64
 import tempfile
 import shutil
 import hashlib
+import re
+import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, List, Dict, Any, Set
+from typing import Optional, List, Dict, Any
+from urllib.parse import urlsplit
 
-from fastapi import FastAPI, UploadFile, File, Form, Query, HTTPException, BackgroundTasks, WebSocket, WebSocketDisconnect
-from fastapi.responses import StreamingResponse, JSONResponse, FileResponse
+from fastapi import FastAPI, Request, UploadFile, File, Form, Query, HTTPException, BackgroundTasks
+from fastapi.responses import StreamingResponse, JSONResponse, FileResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from PIL import Image
 import cv2
+import requests
+
+cv2.setNumThreads(1)
 
 # Import PDF and Email services
 from pdf_service import generate_complaint_pdf
@@ -86,6 +92,16 @@ _model_cache: dict = {}
 def get_model(name: str = "general"):
     """Lazy-load YOLO model weights."""
     if name not in _model_cache:
+        import torch
+
+        if not torch.cuda.is_available():
+            cpu_threads = min(4, os.cpu_count() or 1)
+            torch.set_num_threads(cpu_threads)
+            try:
+                torch.set_num_interop_threads(1)
+            except RuntimeError as exc:
+                print(f"[NagarDristhi AI] Could not set Torch inter-op threads: {exc}")
+
         from ultralytics import YOLO
         candidate_weights = [
             "best.pt",
@@ -162,15 +178,15 @@ async def get_stream_config():
     Returns MediaMTX stream server configurations and playback endpoints.
     MediaMTX GitHub: https://github.com/bluenviron/mediamtx
     """
-    host = os.environ.get("MEDIAMTX_HOST", "localhost")
+    host = os.environ.get("MEDIAMTX_PUBLIC_HOST", "localhost")
     return {
         "server_name": "MediaMTX Real-Time Video Proxy",
         "repository": "https://github.com/bluenviron/mediamtx",
         "protocols": {
-            "webrtc_whep": f"http://{host}:8889",
-            "webrtc_whip": f"http://{host}:8889",
+            "webrtc_whep": "/api/mediamtx/live/{bus_id}/whep",
+            "webrtc_whip": "/api/mediamtx/live/{bus_id}/whip",
             "hls": f"http://{host}:8888",
-            "rtsp": f"rtsp://{host}:8554",
+            "rtsp": f"{MEDIAMTX_RTSP_BASE_URL}/live/{{bus_id}}",
             "rtmp": f"rtmp://{host}:1935",
             "api": f"http://{host}:9997"
         },
@@ -182,8 +198,9 @@ async def get_stream_config():
             "bus5": "/live/bus5"
         },
         "instructions": (
-            "To stream from phone, use the NagarDristhi Flutter mobile app or OBS / RTSP camera app "
-            f"pointing to rtsp://{host}:8554/live/<bus_id>. Browsers consume WebRTC (WHEP) via port 8889 or HLS via port 8888."
+            "The mobile app publishes encoded camera video using WHIP. The dashboard reads "
+            "the same MediaMTX stream using WHEP. Open UDP and TCP 8189, and configure "
+            "MEDIAMTX_PUBLIC_HOST so ICE candidates contain the public host."
         )
     }
 
@@ -218,11 +235,12 @@ class StreamRegisterRequest(BaseModel):
 
 @app.post("/api/stream/register")
 async def register_stream(req: StreamRegisterRequest):
-    """Register or update an active mobile stream."""
+    """Register a MediaMTX stream and start YOLO against its encoded RTSP source."""
+    stream_path = _media_stream_path(req.bus_id)
     stream_info = {
         "bus_id": req.bus_id,
-        "stream_url": req.stream_url or f"http://localhost:8889/live/{req.bus_id.lower().replace(' ', '')}",
-        "stream_type": req.stream_type,
+        "stream_url": _media_whep_path(req.bus_id),
+        "stream_type": "mediamtx_webrtc",
         "lat": req.lat,
         "lng": req.lng,
         "speed": req.speed,
@@ -233,7 +251,124 @@ async def register_stream(req: StreamRegisterRequest):
         "last_ping_ts": time.time()
     }
     ACTIVE_STREAMS[req.bus_id] = stream_info
+    LIVE_STREAM_TELEMETRY.setdefault(req.bus_id, {
+        "bus_id": req.bus_id,
+        "frame_seq": 0,
+        "frames_received": 0,
+        "video_fps": 0.0,
+        "inference_fps": 0.0,
+        "detections": [],
+        "potholes_detected": 0,
+        "max_conf": 0.0,
+        "buffer_count": 0,
+        "proofs_collected": 0,
+        "last_complaint_id": None,
+    })
+    _ensure_inference_worker(req.bus_id)
+    print(
+        f"[MediaMTX] Registered {req.bus_id} at "
+        f"{MEDIAMTX_RTSP_BASE_URL}/live/{stream_path}"
+    )
     return {"status": "registered", "stream": stream_info}
+
+
+async def _proxy_mediamtx_signaling(
+    request: Request,
+    bus_path: str,
+    protocol: str,
+    session_id: Optional[str] = None,
+):
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", bus_path) or protocol not in {
+        "whip",
+        "whep",
+    }:
+        raise HTTPException(status_code=404, detail="Invalid MediaMTX resource.")
+    if session_id is not None and not re.fullmatch(r"[a-zA-Z0-9._~-]+", session_id):
+        raise HTTPException(status_code=404, detail="Invalid MediaMTX session.")
+
+    target_url = f"{MEDIAMTX_WEBRTC_BASE_URL}/live/{bus_path}/{protocol}"
+    if session_id:
+        target_url += f"/{session_id}"
+    request_headers = {
+        name: request.headers[name]
+        for name in ("accept", "content-type", "authorization", "if-match")
+        if name in request.headers
+    }
+
+    try:
+        upstream = await asyncio.to_thread(
+            requests.request,
+            request.method,
+            target_url,
+            data=await request.body(),
+            headers=request_headers,
+            timeout=15,
+            allow_redirects=False,
+        )
+    except requests.RequestException as error:
+        print(f"[MediaMTX] Signaling proxy failed for {target_url}: {error!r}")
+        raise HTTPException(
+            status_code=502, detail="MediaMTX signaling server is unavailable."
+        ) from error
+    if request.method == "POST" or upstream.status_code >= 400:
+        print(
+            f"[MediaMTX] {request.method} {target_url} "
+            f"returned HTTP {upstream.status_code}."
+        )
+
+    response_headers = {
+        name: upstream.headers[name]
+        for name in ("content-type", "accept-patch", "etag", "cache-control")
+        if name in upstream.headers
+    }
+    location = upstream.headers.get("location")
+    if location:
+        parsed_location = urlsplit(location)
+        location_path = parsed_location.path
+        internal_root = f"/live/{bus_path}/{protocol}"
+        if location_path.startswith(internal_root):
+            location_suffix = location_path[len(internal_root):]
+        elif not parsed_location.scheme and not location.startswith("/"):
+            location_suffix = f"/{location_path}"
+        else:
+            location_suffix = ""
+        response_headers["location"] = (
+            f"/api/mediamtx/live/{bus_path}/{protocol}{location_suffix}"
+        )
+
+    return Response(
+        content=upstream.content,
+        status_code=upstream.status_code,
+        headers=response_headers,
+    )
+
+
+@app.api_route(
+    "/api/mediamtx/live/{bus_path}/{protocol}",
+    methods=["OPTIONS", "POST", "PATCH", "DELETE"],
+)
+async def proxy_mediamtx_signaling(
+    request: Request,
+    bus_path: str,
+    protocol: str,
+):
+    return await _proxy_mediamtx_signaling(request, bus_path, protocol)
+
+
+@app.api_route(
+    "/api/mediamtx/live/{bus_path}/{protocol}/{session_id}",
+    methods=["OPTIONS", "POST", "PATCH", "DELETE"],
+)
+async def proxy_mediamtx_session_signaling(
+    request: Request,
+    bus_path: str,
+    protocol: str,
+    session_id: str,
+):
+    return await _proxy_mediamtx_signaling(
+        request, bus_path, protocol, session_id
+    )
+
 
 @app.post("/api/stream/heartbeat/{bus_id}")
 async def stream_heartbeat(bus_id: str, lat: Optional[float] = None, lng: Optional[float] = None, speed: Optional[float] = None):
@@ -249,40 +384,46 @@ async def stream_heartbeat(bus_id: str, lat: Optional[float] = None, lng: Option
 @app.delete("/api/stream/{bus_id}")
 async def unregister_stream(bus_id: str):
     """Unregister stream when mobile app stops broadcasting."""
-    LIVE_FRAMES.pop(bus_id, None)
-    LIVE_RAW_FRAMES.pop(bus_id, None)
-    LATEST_BOXES.pop(bus_id, None)
     LIVE_STREAM_TELEMETRY.pop(bus_id, None)
     LIVE_POTHOLE_BUFFER.pop(bus_id, None)
     task = INFERENCE_TASKS.pop(bus_id, None)
     if task and not task.done():
         task.cancel()
+    stop_event = INFERENCE_STOP_EVENTS.pop(bus_id, None)
+    if stop_event:
+        stop_event.set()
     if bus_id in ACTIVE_STREAMS:
         del ACTIVE_STREAMS[bus_id]
         return {"status": "unregistered", "bus_id": bus_id}
     return {"status": "not_active", "bus_id": bus_id}
 
-# Live frame buffers for decoupled 30 FPS mobile camera streaming + async YOLO
-LIVE_FRAMES: Dict[str, bytes] = {}
-LIVE_RAW_FRAMES: Dict[str, Dict[str, Any]] = {}
-LATEST_BOXES: Dict[str, Dict[str, Any]] = {}
-VIEWER_QUEUES: Dict[str, Set[asyncio.Queue]] = {}
 INFERENCE_TASKS: Dict[str, asyncio.Task] = {}
+INFERENCE_STOP_EVENTS: Dict[str, threading.Event] = {}
 LIVE_STREAM_TELEMETRY: Dict[str, Dict[str, Any]] = {}
 LIVE_POTHOLE_BUFFER: Dict[str, List[Dict[str, Any]]] = {}
 LAST_LIVE_COMPLAINT_TS: Dict[str, float] = {}
+LIVE_INFERENCE_IMAGE_SIZE = 320
+MEDIAMTX_RTSP_BASE_URL = os.environ.get(
+    "MEDIAMTX_RTSP_BASE_URL", "rtsp://127.0.0.1:8554"
+).rstrip("/")
+MEDIAMTX_WEBRTC_BASE_URL = os.environ.get(
+    "MEDIAMTX_WEBRTC_BASE_URL", "http://127.0.0.1:8889"
+).rstrip("/")
 
-def _build_waiting_frame_jpeg(bus_id: str) -> bytes:
-    """Create a lightweight standby JPEG frame while waiting for first mobile camera frame."""
-    import numpy as np
-    canvas = np.zeros((360, 640, 3), dtype=np.uint8)
-    canvas[:] = (15, 23, 42)
-    cv2.putText(canvas, f"{bus_id} // CONNECTED", (160, 165),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.9, (55, 175, 212), 2, cv2.LINE_AA)
-    cv2.putText(canvas, "Waiting for live camera frames from phone...", (115, 205),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 220, 240), 1, cv2.LINE_AA)
-    _, enc = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
-    return enc.tobytes()
+def _media_stream_path(bus_id: str) -> str:
+    path = re.sub(r"[^a-zA-Z0-9_-]", "", bus_id).lower()
+    if not path:
+        raise HTTPException(status_code=400, detail="Invalid bus ID.")
+    return path
+
+
+def _media_whep_path(bus_id: str) -> str:
+    return f"/api/mediamtx/live/{_media_stream_path(bus_id)}/whep"
+
+
+def _media_rtsp_url(bus_id: str) -> str:
+    return f"{MEDIAMTX_RTSP_BASE_URL}/live/{_media_stream_path(bus_id)}"
+
 
 def _draw_boxes_and_hud(img_bgr, bus_id: str, lat: float, lng: float, boxes: List[Dict[str, Any]]):
     """Draw cached YOLO bounding boxes + telemetry HUD on frame in <1ms."""
@@ -311,31 +452,12 @@ def _draw_boxes_and_hud(img_bgr, bus_id: str, lat: float, lng: float, boxes: Lis
     return frame
 
 
-def _broadcast_frame_to_viewers(bus_id: str, jpg_bytes: bytes):
-    """Push latest JPEG frame to all connected browser viewer WebSockets without blocking."""
-    queues = VIEWER_QUEUES.get(bus_id)
-    if not queues:
-        return
-    for q in list(queues):
-        if q.full():
-            try:
-                q.get_nowait()
-            except asyncio.QueueEmpty:
-                pass
-        try:
-            q.put_nowait(jpg_bytes)
-        except asyncio.QueueFull:
-            pass
-
-
-def _run_yolo_sync(img_bgr):
-    """Run YOLOv11 inference synchronously inside threadpool."""
+def _detections_from_result(result):
     model = get_model("general")
-    res = model(img_bgr, conf=0.35, imgsz=416, verbose=False)[0]
     detections: List[Dict[str, Any]] = []
     pothole_confs: List[float] = []
-    if res.boxes is not None and len(res.boxes) > 0:
-        for b in res.boxes:
+    if result.boxes is not None and len(result.boxes) > 0:
+        for b in result.boxes:
             cls_name = model.names[int(b.cls)]
             c = float(b.conf)
             xyxy = [round(v, 1) for v in b.xyxy[0].tolist()]
@@ -347,6 +469,48 @@ def _run_yolo_sync(img_bgr):
             if "pothole" in cls_name.lower() and c >= 0.50:
                 pothole_confs.append(round(c, 2))
     return detections, pothole_confs
+
+
+def _queue_latest_result(loop, result_queue, item):
+    if result_queue.full():
+        try:
+            result_queue.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+    try:
+        result_queue.put_nowait(item)
+    except asyncio.QueueFull:
+        pass
+
+
+def _run_yolo_rtsp_source(bus_id: str, loop, result_queue, stop_event):
+    """Give the encoded RTSP source to Ultralytics so its stream loader owns decoding."""
+    import torch
+
+    model = get_model("general")
+    image_size = 416 if torch.cuda.is_available() else LIVE_INFERENCE_IMAGE_SIZE
+    source = _media_rtsp_url(bus_id)
+    while not stop_event.is_set():
+        try:
+            results = model.predict(
+                source=source,
+                stream=True,
+                vid_stride=1,
+                conf=0.35,
+                imgsz=image_size,
+                verbose=False,
+            )
+            for result in results:
+                if stop_event.is_set():
+                    break
+                loop.call_soon_threadsafe(
+                    _queue_latest_result, loop, result_queue, result
+                )
+        except Exception as error:
+            if not stop_event.is_set():
+                print(f"[YOLO RTSP {bus_id}] Stream read failed: {error!r}")
+        if not stop_event.is_set():
+            stop_event.wait(1.0)
 
 
 def _save_live_proof_set_sync(bus_id: str, frames_to_save: List[Dict[str, Any]], lat: float, lng: float, speed: float, ts_str: str):
@@ -415,36 +579,67 @@ def _save_live_proof_set_sync(bus_id: str, frames_to_save: List[Dict[str, Any]],
     save_json_store(PROOFS_FILE, SAVED_PROOFS)
     try:
         generate_complaint_pdf(comp, proof_paths, str(PDFS_DIR / f"{complaint_uid}_Official_Notice.pdf"))
-    except Exception:
-        pass
+    except Exception as error:
+        print(f"[YOLO RTSP {bus_id}] Could not generate complaint PDF: {error!r}")
     return complaint_uid, len(proof_records)
 
 
 async def _inference_worker(bus_id: str):
-    """Continuously run YOLOv11 on the latest raw frame without blocking 30 FPS video."""
-    last_seq = -1
+    """Run YOLO's stream loader directly against the encoded MediaMTX RTSP source."""
+    loop = asyncio.get_running_loop()
+    result_queue: asyncio.Queue = asyncio.Queue(maxsize=1)
+    stop_event = threading.Event()
+    INFERENCE_STOP_EVENTS[bus_id] = stop_event
+    producer = threading.Thread(
+        target=_run_yolo_rtsp_source,
+        args=(bus_id, loop, result_queue, stop_event),
+        name=f"yolo-rtsp-{_media_stream_path(bus_id)}",
+        daemon=True,
+    )
+    producer.start()
+    previous_inference_ts = None
+
     try:
-        while bus_id in ACTIVE_STREAMS or bus_id in LIVE_RAW_FRAMES:
-            raw_item = LIVE_RAW_FRAMES.get(bus_id)
-            if not raw_item or raw_item["seq"] == last_seq:
-                await asyncio.sleep(0.015)
+        while bus_id in ACTIVE_STREAMS and not stop_event.is_set():
+            try:
+                result = await asyncio.wait_for(result_queue.get(), timeout=1.0)
+            except asyncio.TimeoutError:
                 continue
 
-            last_seq = raw_item["seq"]
-            img_bgr = raw_item["img"]
-            lat = raw_item["lat"]
-            lng = raw_item["lng"]
-            speed = raw_item["speed"]
-            ts_str = raw_item["ts"]
+            img_bgr = result.orig_img
+            if img_bgr is None:
+                continue
 
-            detections, pothole_confs = await asyncio.to_thread(_run_yolo_sync, img_bgr)
+            stream_info = ACTIVE_STREAMS.get(bus_id, {})
+            lat = float(stream_info.get("lat", 34.0837))
+            lng = float(stream_info.get("lng", 74.7973))
+            speed = float(stream_info.get("speed", 0.0))
+            ts_str = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+            detections, pothole_confs = _detections_from_result(result)
             now = time.time()
-            LATEST_BOXES[bus_id] = {"boxes": detections, "ts": now}
-
             tel = LIVE_STREAM_TELEMETRY.setdefault(bus_id, {})
+            tel["frames_received"] = tel.get("frames_received", 0) + 1
+            tel["frame_seq"] = tel.get("frame_seq", 0) + 1
+            if previous_inference_ts is None:
+                tel["inference_fps"] = 0.0
+            else:
+                inference_dt = max(0.001, now - previous_inference_ts)
+                instantaneous_fps = 1.0 / inference_dt
+                previous_fps = tel.get("inference_fps", instantaneous_fps)
+                tel["inference_fps"] = round(previous_fps * 0.8 + instantaneous_fps * 0.2, 1)
+            tel["_last_inference_ts"] = now
+            tel["_last_ts"] = now
+            tel["fps"] = tel["inference_fps"]
+            tel["video_fps"] = tel["inference_fps"]
+            tel["bus_id"] = bus_id
+            tel["last_updated"] = ts_str
             tel["detections"] = detections
             tel["potholes_detected"] = len(detections)
             tel["max_conf"] = max([d["confidence"] for d in detections], default=0.0)
+            tel.setdefault("buffer_count", len(LIVE_POTHOLE_BUFFER.get(bus_id, [])))
+            tel.setdefault("proofs_collected", 0)
+            tel.setdefault("last_complaint_id", None)
+            previous_inference_ts = now
 
             if pothole_confs:
                 annotated = _draw_boxes_and_hud(img_bgr, bus_id, lat, lng, detections)
@@ -472,9 +667,10 @@ async def _inference_worker(bus_id: str):
                     tel["last_complaint_id"] = cid
                     tel["proof_saved_now"] = True
 
-            await asyncio.sleep(0.005)
-    except asyncio.CancelledError:
-        pass
+    finally:
+        stop_event.set()
+        if INFERENCE_STOP_EVENTS.get(bus_id) is stop_event:
+            INFERENCE_STOP_EVENTS.pop(bus_id, None)
 
 
 def _ensure_inference_worker(bus_id: str):
@@ -482,185 +678,21 @@ def _ensure_inference_worker(bus_id: str):
     if task is None or task.done():
         INFERENCE_TASKS[bus_id] = asyncio.create_task(_inference_worker(bus_id))
 
-
-def _ingest_frame_fast(bus_id: str, raw_bytes: bytes, lat: float, lng: float, speed: float) -> Dict[str, Any]:
-    """Non-blocking 30 FPS frame ingestion: overlay latest boxes, broadcast to viewers, feed YOLO worker."""
-    import numpy as np
-    now = time.time()
-    ts_str = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
-
-    prev_tel = LIVE_STREAM_TELEMETRY.get(bus_id, {})
-    prev_ts = prev_tel.get("_last_ts", now - 0.033)
-    dt = max(0.01, now - prev_ts)
-    inst_fps = round(min(60.0, 1.0 / dt), 1)
-    prev_fps = prev_tel.get("fps", inst_fps)
-    smooth_fps = round((prev_fps * 0.8) + (inst_fps * 0.2), 1)
-    frame_seq = prev_tel.get("frame_seq", 0) + 1
-    frames_received = prev_tel.get("frames_received", 0) + 1
-
-    img_bgr = cv2.imdecode(np.frombuffer(raw_bytes, np.uint8), cv2.IMREAD_COLOR)
-    if img_bgr is not None:
-        LIVE_RAW_FRAMES[bus_id] = {
-            "seq": frame_seq,
-            "img": img_bgr,
-            "lat": lat,
-            "lng": lng,
-            "speed": speed,
-            "ts": ts_str,
-        }
-        box_entry = LATEST_BOXES.get(bus_id)
-        boxes = box_entry["boxes"] if (box_entry and (now - box_entry["ts"]) < 1.5) else []
-        overlay = _draw_boxes_and_hud(img_bgr, bus_id, lat, lng, boxes)
-        _, enc = cv2.imencode(".jpg", overlay, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
-        jpg_bytes = enc.tobytes()
-    else:
-        jpg_bytes = raw_bytes
-
-    LIVE_FRAMES[bus_id] = jpg_bytes
-    _broadcast_frame_to_viewers(bus_id, jpg_bytes)
-
-    tel = LIVE_STREAM_TELEMETRY.setdefault(bus_id, {})
-    proof_saved_now = bool(tel.pop("proof_saved_now", False))
-    tel.update({
-        "bus_id": bus_id,
-        "frame_seq": frame_seq,
-        "frames_received": frames_received,
-        "fps": smooth_fps,
-        "last_updated": ts_str,
-        "_last_ts": now,
-    })
-    tel.setdefault("detections", [])
-    tel.setdefault("potholes_detected", 0)
-    tel.setdefault("max_conf", 0.0)
-    tel.setdefault("buffer_count", len(LIVE_POTHOLE_BUFFER.get(bus_id, [])))
-    tel.setdefault("proofs_collected", 0)
-    tel.setdefault("last_complaint_id", None)
-
-    if bus_id not in ACTIVE_STREAMS:
-        ACTIVE_STREAMS[bus_id] = {
-            "bus_id": bus_id,
-            "stream_url": f"/api/stream/latest_frame/{bus_id}",
-            "stream_type": "mobile_camera",
-            "lat": lat,
-            "lng": lng,
-            "speed": speed,
-            "heading": 110.0,
-            "device_label": "Flutter Mobile Camera (30 FPS WS)",
-            "status": "streaming",
-            "has_live_frames": True,
-            "connected_at": datetime.utcnow().isoformat() + "Z",
-            "last_ping_ts": now,
-        }
-    else:
-        ACTIVE_STREAMS[bus_id]["last_ping_ts"] = now
-        ACTIVE_STREAMS[bus_id]["lat"] = lat
-        ACTIVE_STREAMS[bus_id]["lng"] = lng
-        ACTIVE_STREAMS[bus_id]["speed"] = speed
-        ACTIVE_STREAMS[bus_id]["has_live_frames"] = True
-        ACTIVE_STREAMS[bus_id]["stream_url"] = f"/api/stream/latest_frame/{bus_id}"
-
-    _ensure_inference_worker(bus_id)
-
-    return {
-        "status": "ok",
-        "bus_id": bus_id,
-        "frame_seq": frame_seq,
-        "frames_received": frames_received,
-        "fps": smooth_fps,
-        "potholes_detected": tel["potholes_detected"],
-        "max_conf": tel["max_conf"],
-        "buffer_count": tel["buffer_count"],
-        "proof_saved": proof_saved_now,
-        "complaint_id": tel["last_complaint_id"],
-    }
-
-
-@app.websocket("/ws/stream/ingest/{bus_id}")
-async def ws_ingest_stream(websocket: WebSocket, bus_id: str):
-    """High-speed 30 FPS WebSocket ingestion endpoint for the Flutter mobile app."""
-    await websocket.accept()
-    lat, lng, speed = 34.0837, 74.7973, 0.0
-    try:
-        while True:
-            msg = await websocket.receive()
-            if msg["type"] == "websocket.disconnect":
-                break
-            if "text" in msg and msg["text"]:
-                try:
-                    meta = json.loads(msg["text"])
-                    lat = float(meta.get("lat", lat))
-                    lng = float(meta.get("lng", lng))
-                    speed = float(meta.get("speed", speed))
-                except Exception:
-                    pass
-            elif "bytes" in msg and msg["bytes"]:
-                ack = _ingest_frame_fast(bus_id, msg["bytes"], lat, lng, speed)
-                if ack["frame_seq"] % 5 == 0 or ack["potholes_detected"] > 0 or ack["proof_saved"]:
-                    await websocket.send_text(json.dumps(ack))
-    except WebSocketDisconnect:
-        pass
-    except Exception:
-        pass
-
-
-@app.websocket("/ws/stream/view/{bus_id}")
-async def ws_view_stream(websocket: WebSocket, bus_id: str):
-    """High-speed 30 FPS WebSocket binary JPEG stream for the browser dashboard."""
-    await websocket.accept()
-    q: asyncio.Queue = asyncio.Queue(maxsize=2)
-    VIEWER_QUEUES.setdefault(bus_id, set()).add(q)
-    try:
-        first_frame = LIVE_FRAMES.get(bus_id) or _build_waiting_frame_jpeg(bus_id)
-        await websocket.send_bytes(first_frame)
-        while True:
-            frame_bytes = await q.get()
-            await websocket.send_bytes(frame_bytes)
-    except WebSocketDisconnect:
-        pass
-    except Exception:
-        pass
-    finally:
-        queues = VIEWER_QUEUES.get(bus_id)
-        if queues:
-            queues.discard(q)
-
-
-@app.post("/api/stream/frame/{bus_id}")
-async def push_stream_frame(
-    bus_id: str,
-    file: UploadFile = File(...),
-    lat: float = Form(34.0837),
-    lng: float = Form(74.7973),
-    speed: float = Form(0.0)
-):
-    """HTTP fallback frame endpoint backed by the non-blocking 30 FPS pipeline."""
-    raw_bytes = await file.read()
-    return _ingest_frame_fast(bus_id, raw_bytes, lat, lng, speed)
-
-@app.get("/api/stream/latest_frame/{bus_id}")
-async def get_latest_frame(bus_id: str):
-    """Return the latest annotated JPEG frame for reliable tunnel-safe live polling."""
-    from fastapi.responses import Response
-    frame = LIVE_FRAMES.get(bus_id)
-    if not frame:
-        frame = _build_waiting_frame_jpeg(bus_id)
-    tel = LIVE_STREAM_TELEMETRY.get(bus_id, {})
-    return Response(
-        content=frame,
-        media_type="image/jpeg",
-        headers={
-            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-            "Pragma": "no-cache",
-            "Expires": "0",
-            "X-Frame-Seq": str(tel.get("frame_seq", 0)),
-        },
-    )
-
 @app.get("/api/stream/telemetry/{bus_id}")
 async def get_stream_telemetry(bus_id: str):
     """Return real-time AI inference telemetry for a live streaming bus."""
     tel = dict(LIVE_STREAM_TELEMETRY.get(bus_id, {}))
+    now = time.time()
+    last_frame_ts = tel.get("_last_ts")
+    if last_frame_ts is None or now - last_frame_ts > 1.0:
+        tel["video_fps"] = 0.0
+    else:
+        tel["video_fps"] = tel.get("fps", 0.0)
+    last_inference_ts = tel.get("_last_inference_ts")
+    if last_inference_ts is None or now - last_inference_ts > 1.0:
+        tel["inference_fps"] = 0.0
     tel.pop("_last_ts", None)
+    tel.pop("_last_inference_ts", None)
     stream_info = ACTIVE_STREAMS.get(bus_id)
     return {
         "bus_id": bus_id,
@@ -670,6 +702,8 @@ async def get_stream_telemetry(bus_id: str):
             "bus_id": bus_id,
             "frame_seq": 0,
             "frames_received": 0,
+            "video_fps": 0.0,
+            "inference_fps": 0.0,
             "potholes_detected": 0,
             "max_conf": 0.0,
             "detections": [],
@@ -679,33 +713,6 @@ async def get_stream_telemetry(bus_id: str):
             "last_complaint_id": None,
         },
     }
-
-@app.get("/api/stream/mjpeg/{bus_id}")
-async def stream_mjpeg(bus_id: str):
-    """Stream live annotated MJPEG frames from the mobile camera to the browser."""
-    import asyncio
-
-    async def frame_generator():
-        waiting_jpg = _build_waiting_frame_jpeg(bus_id)
-        while True:
-            frame = LIVE_FRAMES.get(bus_id)
-            payload = frame if frame else waiting_jpg
-            yield (
-                b"--frame\r\n"
-                b"Content-Type: image/jpeg\r\n\r\n" + payload + b"\r\n"
-            )
-            if bus_id not in ACTIVE_STREAMS and not frame:
-                break
-            await asyncio.sleep(0.15)
-
-    return StreamingResponse(
-        frame_generator(),
-        media_type="multipart/x-mixed-replace; boundary=frame",
-        headers={
-            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-            "X-Accel-Buffering": "no",
-        },
-    )
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # 3. PROOF COLLECTION & VIDEO INFERENCE WITH GEOTAGGING
@@ -750,17 +757,23 @@ def upload_stream_video(
         tmp_video_path = tmp.name
 
     try:
+        file_size = os.path.getsize(tmp_video_path)
+        print(f"[Video Upload] Received {file_size} bytes for {bus_id}.")
         cap = cv2.VideoCapture(tmp_video_path)
         if not cap.isOpened():
             raise HTTPException(status_code=400, detail="Could not open video file.")
 
         video_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        if total_frames <= 0: total_frames = 1
-        duration_sec = round(total_frames / video_fps, 1)
+        duration_sec = round(total_frames / video_fps, 1) if total_frames > 0 else 0.0
 
         model = get_model("general")
-        frame_interval = max(1, total_frames // 40)  # sample ~40 frames
+        max_sampled_frames = 40
+        frame_interval = (
+            max(1, (total_frames + max_sampled_frames - 1) // max_sampled_frames)
+            if total_frames > 0
+            else max(1, round(video_fps))
+        )
 
         detections_by_frame = []
         frame_idx = 0
@@ -795,6 +808,8 @@ def upload_stream_video(
                     "raw_frame": frame.copy(),
                     "annotated_frame": res.plot()
                 })
+                if len(detections_by_frame) >= max_sampled_frames:
+                    break
             else:
                 ret = cap.grab()
                 if not ret:
@@ -803,6 +818,10 @@ def upload_stream_video(
             frame_idx += 1
 
         cap.release()
+        print(
+            f"[Video Upload] Analyzed {len(detections_by_frame)} frames "
+            f"from {bus_id} ({duration_sec}s)."
+        )
 
         frames_with_potholes = [f for f in detections_by_frame if len(f["potholes"]) > 0]
         frames_with_potholes.sort(key=lambda x: (len(x["potholes"]), x["max_conf"]), reverse=True)
@@ -941,6 +960,10 @@ def upload_stream_video(
         except Exception as pe:
             print(f"Warning: PDF pre-generation error: {pe}")
 
+        print(
+            f"[Video Upload] Completed {bus_id}: {len(proof_records)} proofs, "
+            f"complaint {complaint_uid}."
+        )
         return JSONResponse({
             "status": "success",
             "message": f"Successfully processed video, captured {len(proof_records)} proof images, and filed complaint {complaint_uid}.",

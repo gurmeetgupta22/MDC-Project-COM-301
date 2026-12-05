@@ -192,11 +192,12 @@ const DataLayer = window.DataLayer = (() => {
         buses.forEach(b => {
           if (activeMap[b.id]) {
             const stream = activeMap[b.id];
-            const newUrl = stream.stream_url || `/api/stream/mjpeg/${encodeURIComponent(b.id)}`;
+            const mediaPath = b.id.toLowerCase().replace(/[^a-z0-9_-]/g, '');
+            const newUrl = stream.stream_url || `/api/mediamtx/live/${mediaPath}/whep`;
             if (b.status !== "online" || b.streamUrl !== newUrl) {
               b.status = "online";
               b.cameraStatus = stream.has_live_frames ? "LIVE MOBILE CAMERA" : "STREAMING (MediaMTX)";
-              b.fps = 25.0;
+              b.fps = 0.0;
               b.streamUrl = newUrl;
               changed = true;
             }

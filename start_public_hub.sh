@@ -2,8 +2,8 @@
 # ==============================================================================
 # NagarDristhi Public Hub Launcher (Works over 4G/5G Mobile Data — No Same Wi-Fi)
 # ==============================================================================
-# Starts the FastAPI + Web Dashboard server on port 8000 and opens a public
-# HTTPS tunnel so your phone can stream/upload video from any mobile network.
+# Starts MediaMTX, FastAPI + the web dashboard, then opens the HTTPS signaling
+# tunnel. WebRTC media itself uses the public host's UDP/TCP ICE port.
 
 set -e
 
@@ -15,14 +15,33 @@ if [ -f "venv/bin/activate" ]; then
   source venv/bin/activate
 fi
 
-# Start FastAPI server in background
-uvicorn app:app --host 0.0.0.0 --port $PORT &
+mkdir -p data
+
+MEDIAMTX_PID=
+if [ -x "mediamtx/mediamtx" ]; then
+  if [ -n "${MEDIAMTX_PUBLIC_HOST:-}" ]; then
+    export MTX_WEBRTCADDITIONALHOSTS="$MEDIAMTX_PUBLIC_HOST"
+  else
+    echo "⚠️  Set MEDIAMTX_PUBLIC_HOST to the public IP/DNS name for 4G/5G WebRTC."
+  fi
+  (cd mediamtx && ./mediamtx mediamtx.yml) > data/mediamtx.log 2>&1 &
+  MEDIAMTX_PID=$!
+else
+  echo "❌ Bundled MediaMTX executable not found at mediamtx/mediamtx."
+  exit 1
+fi
+
+# Start FastAPI server in background (quiet access logs so tunnel URL stays visible)
+PYTHONUNBUFFERED=1 uvicorn app:app --host 0.0.0.0 --port $PORT --no-access-log > data/uvicorn.log 2>&1 &
 SERVER_PID=$!
 
 cleanup() {
   echo ""
   echo "🛑 Shutting down NagarDristhi Hub..."
   kill $SERVER_PID 2>/dev/null || true
+  if [ -n "$MEDIAMTX_PID" ]; then
+    kill "$MEDIAMTX_PID" 2>/dev/null || true
+  fi
 }
 trap cleanup EXIT
 

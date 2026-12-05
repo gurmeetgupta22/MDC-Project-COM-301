@@ -211,6 +211,42 @@
   justify-content: center;
 }
 
+.tile-viewport[data-video-orientation="portrait"] {
+  max-height: 420px;
+}
+
+.tile-video-status {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  padding: 7px 10px;
+  border: 1px solid rgba(212, 175, 55, 0.45);
+  border-radius: var(--radius-pill);
+  background: rgba(5, 8, 17, 0.8);
+  color: #F8FAFC;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  white-space: nowrap;
+  z-index: 8;
+  pointer-events: none;
+}
+
+.tile-video-status[hidden] {
+  display: none;
+}
+
+.live-video-viewport {
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+}
+
+.live-video-viewport[data-video-orientation="portrait"] {
+  height: min(65vh, 640px);
+  max-width: 100%;
+  margin-inline: auto;
+}
+
 .tile-canvas {
   width: 100%;
   height: 100%;

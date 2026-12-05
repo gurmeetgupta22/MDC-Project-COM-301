@@ -1,12 +1,13 @@
 import 'dart:async';
-import 'package:camera/camera.dart';
+
 import 'package:flutter/material.dart';
+import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:image_picker/image_picker.dart';
+
 import '../theme/app_theme.dart';
 import '../services/location_service.dart';
 import '../services/api_service.dart';
-import '../services/live_stream_service.dart';
-import 'video_record_screen.dart';
+import '../services/mediamtx_live_stream_service.dart';
 import 'proof_history_screen.dart';
 import 'settings_screen.dart';
 
@@ -20,27 +21,44 @@ class HomeStreamScreen extends StatefulWidget {
 class _HomeStreamScreenState extends State<HomeStreamScreen> {
   final LocationService _locService = LocationService();
   final ApiService _apiService = ApiService();
-  final LiveStreamService _liveStreamService = LiveStreamService();
+  final MediaMtxLiveStreamService _liveStreamService =
+      MediaMtxLiveStreamService();
   final ImagePicker _picker = ImagePicker();
 
-  CameraController? _cameraController;
+  final RTCVideoRenderer _videoRenderer = RTCVideoRenderer();
   bool _cameraReady = false;
+  String? _cameraError;
   bool _isUploadingGallery = false;
   int _framesSent = 0;
+  int _potholesDetected = 0;
+  int _proofSetsSaved = 0;
+  int _secondsElapsed = 0;
 
   String _selectedBus = 'Bus 1';
   bool _isStreaming = false;
   bool _isBackendReachable = false;
   Timer? _heartbeatTimer;
+  Timer? _streamClockTimer;
+  Timer? _telemetryTimer;
+  Timer? _publisherDisconnectTimer;
   GpsTelemetry _telemetry = LocationService().currentTelemetry;
   StreamSubscription? _sub;
+  String _connectionState = 'idle';
+  bool _publisherConnected = false;
+  bool _isRestartingPublisher = false;
+
+  Color get _liveStatusColor {
+    if (!_isStreaming) return Colors.red;
+    if (_connectionState == 'connected') return AppTheme.successGreen;
+    if (_connectionState == 'reconnecting') return AppTheme.goldAccent;
+    return AppTheme.textMuted;
+  }
 
   @override
   void initState() {
     super.initState();
     _locService.startTracking();
     _sub = _locService.telemetryStream.listen((data) {
-      _liveStreamService.updateTelemetry(data);
       if (mounted) setState(() => _telemetry = data);
     });
     _checkServer();
@@ -49,29 +67,23 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
 
   Future<void> _initCamera() async {
     try {
-      final cameras = await availableCameras();
-      if (cameras.isEmpty) return;
-      final backCam = cameras.firstWhere(
-        (c) => c.lensDirection == CameraLensDirection.back,
-        orElse: () => cameras.first,
-      );
-      final controller = CameraController(
-        backCam,
-        ResolutionPreset.low,
-        enableAudio: false,
-        imageFormatGroup: ImageFormatGroup.yuv420,
-      );
-      await controller.initialize();
+      await _videoRenderer.initialize();
+      final stream = await _liveStreamService.initializeCamera();
       if (!mounted) {
-        await controller.dispose();
         return;
       }
+      _videoRenderer.srcObject = stream;
       setState(() {
-        _cameraController = controller;
         _cameraReady = true;
+        _cameraError = null;
       });
-    } catch (_) {
-      // Headless / desktop / test fallback: keep simulated HUD viewfinder
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _cameraReady = false;
+          _cameraError = error.toString();
+        });
+      }
     }
   }
 
@@ -80,8 +92,12 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
     _isStreaming = false;
     _locService.stopTracking();
     _heartbeatTimer?.cancel();
-    _liveStreamService.stop(_cameraController);
-    _cameraController?.dispose();
+    _streamClockTimer?.cancel();
+    _telemetryTimer?.cancel();
+    _publisherDisconnectTimer?.cancel();
+    _publisherConnected = false;
+    unawaited(_liveStreamService.dispose());
+    unawaited(_videoRenderer.dispose());
     _sub?.cancel();
     super.dispose();
   }
@@ -91,31 +107,64 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
     if (mounted) setState(() => _isBackendReachable = ok);
   }
 
-  void _toggleLiveStream() async {
+  Future<void> _toggleLiveStream() async {
     if (_isStreaming) {
       _heartbeatTimer?.cancel();
+      _streamClockTimer?.cancel();
+      _telemetryTimer?.cancel();
+      _publisherDisconnectTimer?.cancel();
+      _publisherConnected = false;
       setState(() => _isStreaming = false);
-      await _liveStreamService.stop(_cameraController);
+      await _liveStreamService.stop();
       await _apiService.unregisterStream(_selectedBus);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Live camera stream stopped.')),
+          SnackBar(
+            content: Text(
+              'Live stream stopped · $_framesSent frames, $_potholesDetected potholes, $_proofSetsSaved proof sets saved.',
+            ),
+          ),
         );
       }
     } else {
-      setState(() => _isStreaming = true);
+      if (!_cameraReady) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              _cameraError == null
+                  ? 'Camera is not ready. Allow camera access and try again.'
+                  : 'Camera unavailable: $_cameraError',
+            ),
+          ),
+        );
+        return;
+      }
+
+      setState(() {
+        _isStreaming = true;
+        _framesSent = 0;
+        _potholesDetected = 0;
+        _proofSetsSaved = 0;
+        _secondsElapsed = 0;
+        _connectionState = 'connecting';
+      });
+      _publisherConnected = false;
       try {
-        final latestFrameUrl =
-            '${_apiService.serverUrl}/api/stream/latest_frame/${Uri.encodeComponent(_selectedBus)}';
         await _apiService.registerMediaMtxStream(
           busId: _selectedBus,
           lat: _telemetry.latitude,
           lng: _telemetry.longitude,
           speed: _telemetry.speedKmh,
-          customStreamUrl: _cameraReady
-              ? latestFrameUrl
-              : _apiService.getMediaMtxWebRtcUrl(_selectedBus),
         );
+
+        if (!mounted) {
+          await _apiService.unregisterStream(_selectedBus);
+          return;
+        }
+
+        _streamClockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+          if (mounted && _isStreaming) setState(() => _secondsElapsed++);
+        });
 
         _heartbeatTimer = Timer.periodic(const Duration(seconds: 4), (_) {
           _apiService.sendHeartbeat(
@@ -125,22 +174,22 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
             speed: _telemetry.speedKmh,
           );
         });
+        _telemetryTimer = Timer.periodic(
+          const Duration(seconds: 1),
+          (_) => _refreshStreamTelemetry(),
+        );
 
-        // Stream live 30 FPS YUV420->JPEG frames over WebSocket
-        if (_cameraReady && _cameraController != null) {
-          _framesSent = 0;
-          await _liveStreamService.start(
-            controller: _cameraController!,
-            busId: _selectedBus,
-            initialTelemetry: _telemetry,
-            onAck: (ack) {
-              if (mounted && _isStreaming) {
-                setState(() {
-                  _framesSent = (ack['frames_received'] as num?)?.toInt() ?? (_framesSent + 5);
-                });
-              }
-            },
-          );
+        await _liveStreamService.start(
+          busId: _selectedBus,
+          onConnectionState: _handlePublisherConnectionState,
+        );
+        if (mounted && _isStreaming) {
+          _publisherConnected = true;
+          if (_connectionState == 'reconnecting') {
+            _schedulePublisherRestart(const Duration(seconds: 5));
+          } else {
+            setState(() => _connectionState = 'connected');
+          }
         }
 
         if (mounted) {
@@ -153,9 +202,7 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      _cameraReady
-                          ? 'Streaming LIVE camera frames on $_selectedBus with GPS!'
-                          : 'Registered $_selectedBus on MediaMTX (${_apiService.getMediaMtxRtspUrl(_selectedBus)})',
+                      'Publishing live video on $_selectedBus to MediaMTX.',
                       style: const TextStyle(fontSize: 12),
                     ),
                   ),
@@ -165,13 +212,133 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
           );
         }
       } catch (e) {
-        setState(() => _isStreaming = false);
+        _heartbeatTimer?.cancel();
+        _telemetryTimer?.cancel();
+        _streamClockTimer?.cancel();
+        _publisherDisconnectTimer?.cancel();
+        _publisherConnected = false;
+        await _liveStreamService.stop();
+        await _apiService.unregisterStream(_selectedBus);
         if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Failed to start stream: $e')),
-          );
+          setState(() {
+            _isStreaming = false;
+            _connectionState = 'failed';
+          });
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text('Failed to start stream: $e')));
         }
       }
+    }
+  }
+
+  void _handlePublisherConnectionState(String rawState) {
+    if (!mounted || !_isStreaming) return;
+
+    const statePrefix = 'RTCPeerConnectionState';
+    final state = rawState.startsWith(statePrefix)
+        ? rawState.substring(statePrefix.length).toLowerCase()
+        : rawState.toLowerCase();
+
+    if (state == 'connected') {
+      _publisherDisconnectTimer?.cancel();
+      if (_connectionState != 'connected') {
+        setState(() => _connectionState = 'connected');
+      }
+      return;
+    }
+
+    if (state == 'disconnected' || state == 'failed') {
+      if (_connectionState != 'reconnecting') {
+        setState(() => _connectionState = 'reconnecting');
+      }
+      if (_publisherConnected) {
+        _schedulePublisherRestart(
+          state == 'failed' ? Duration.zero : const Duration(seconds: 5),
+        );
+      }
+      return;
+    }
+
+    if (state == 'connecting' || state == 'new') {
+      if (_connectionState != 'connecting') {
+        setState(() => _connectionState = 'connecting');
+      }
+    }
+  }
+
+  void _schedulePublisherRestart(Duration delay) {
+    _publisherDisconnectTimer?.cancel();
+    _publisherDisconnectTimer = Timer(delay, () {
+      if (_isStreaming &&
+          _publisherConnected &&
+          _connectionState == 'reconnecting') {
+        unawaited(_restartPublisher());
+      }
+    });
+  }
+
+  Future<void> _restartPublisher() async {
+    if (!_isStreaming || _isRestartingPublisher) return;
+
+    _isRestartingPublisher = true;
+    _publisherConnected = false;
+    _publisherDisconnectTimer?.cancel();
+    if (mounted) setState(() => _connectionState = 'reconnecting');
+
+    try {
+      await _liveStreamService.stop();
+      if (!mounted || !_isStreaming) return;
+
+      await _liveStreamService.start(
+        busId: _selectedBus,
+        onConnectionState: _handlePublisherConnectionState,
+      );
+      if (mounted && _isStreaming) {
+        _publisherConnected = true;
+        if (_connectionState == 'reconnecting') {
+          _schedulePublisherRestart(const Duration(seconds: 5));
+        } else {
+          setState(() => _connectionState = 'connected');
+        }
+      }
+    } catch (error) {
+      await _handlePublisherFailure('reconnect failed: $error');
+    } finally {
+      _isRestartingPublisher = false;
+    }
+  }
+
+  Future<void> _refreshStreamTelemetry() async {
+    final response = await _apiService.getStreamTelemetry(_selectedBus);
+    if (!mounted || !_isStreaming || response == null) return;
+    final telemetry = response['telemetry'] as Map<String, dynamic>? ?? {};
+    setState(() {
+      _framesSent = (telemetry['frames_received'] as num?)?.toInt() ?? 0;
+      _potholesDetected =
+          (telemetry['potholes_detected'] as num?)?.toInt() ?? 0;
+      _proofSetsSaved =
+          ((telemetry['proofs_collected'] as num?)?.toInt() ?? 0) ~/ 4;
+    });
+  }
+
+  Future<void> _handlePublisherFailure(String state) async {
+    if (!_isStreaming) return;
+    _heartbeatTimer?.cancel();
+    _streamClockTimer?.cancel();
+    _telemetryTimer?.cancel();
+    _publisherDisconnectTimer?.cancel();
+    _publisherConnected = false;
+    setState(() {
+      _isStreaming = false;
+      _connectionState = state;
+    });
+    await _liveStreamService.stop();
+    await _apiService.unregisterStream(_selectedBus);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Live video connection failed: $state')),
+      );
     }
   }
 
@@ -203,8 +370,10 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
         context: context,
         builder: (ctx) => AlertDialog(
           backgroundColor: AppTheme.surfaceDark,
-          title: const Text('VIDEO ANALYZED · 4 PROOFS SAVED',
-              style: TextStyle(fontSize: 14, color: AppTheme.successGreen)),
+          title: const Text(
+            'VIDEO ANALYZED · 4 PROOFS SAVED',
+            style: TextStyle(fontSize: 14, color: AppTheme.successGreen),
+          ),
           content: Text(
             'Complaint ID: ${complaint['id'] ?? 'CMP-NEW'}\n'
             'Potholes Detected: ${complaint['pothole_count'] ?? 3}\n'
@@ -216,7 +385,10 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(ctx),
-              child: const Text('OK', style: TextStyle(color: AppTheme.goldAccent)),
+              child: const Text(
+                'OK',
+                style: TextStyle(color: AppTheme.goldAccent),
+              ),
             ),
           ],
         ),
@@ -224,9 +396,8 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
     } catch (e) {
       if (mounted) {
         setState(() => _isUploadingGallery = false);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Gallery upload failed: $e')),
-        );
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Gallery upload failed: $e')));
       }
     }
   }
@@ -312,8 +483,13 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
                     CircularProgressIndicator(color: AppTheme.goldAccent),
                     SizedBox(height: 16),
                     Text(
-                      'Uploading Geotagged Video & Running YOLO...',
-                      style: TextStyle(fontFamily: 'monospace', color: AppTheme.goldBright),
+                      'Uploading video and analyzing up to 40 frames.\n'
+                      'Please keep the app open (maximum 5 minutes).',
+                      style: TextStyle(
+                        fontFamily: 'monospace',
+                        color: AppTheme.goldBright,
+                        height: 1.5,
+                      ),
                     ),
                   ],
                 ),
@@ -347,8 +523,11 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          if (_cameraReady && _cameraController != null)
-            CameraPreview(_cameraController!)
+          if (_cameraReady)
+            RTCVideoView(
+              _videoRenderer,
+              objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+            )
           else
             CustomPaint(
               size: const Size(double.infinity, 240),
@@ -364,12 +543,17 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
                   decoration: BoxDecoration(
                     color: Colors.black.withOpacity(0.75),
                     borderRadius: BorderRadius.circular(4),
                     border: Border.all(
-                      color: _isStreaming ? AppTheme.successGreen : AppTheme.borderDark,
+                      color: _isStreaming
+                          ? _liveStatusColor
+                          : AppTheme.borderDark,
                     ),
                   ),
                   child: Row(
@@ -378,27 +562,34 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
                         width: 8,
                         height: 8,
                         decoration: BoxDecoration(
-                          color: _isStreaming ? AppTheme.successGreen : Colors.red,
+                          color: _isStreaming ? _liveStatusColor : Colors.red,
                           shape: BoxShape.circle,
                         ),
                       ),
                       const SizedBox(width: 6),
                       Text(
                         _isStreaming
-                            ? (_cameraReady ? 'LIVE STREAM · $_framesSent FRAMES' : 'RTSP STREAMING')
-                            : (_cameraReady ? 'CAMERA READY' : 'STANDBY · NO CAM'),
+                            ? 'LIVE VIDEO · ${_connectionState.toUpperCase()}'
+                            : (_cameraReady
+                                  ? 'CAMERA READY'
+                                  : 'STANDBY · NO CAM'),
                         style: TextStyle(
                           fontFamily: 'monospace',
                           fontSize: 9.5,
                           fontWeight: FontWeight.bold,
-                          color: _isStreaming ? AppTheme.successGreen : AppTheme.textMuted,
+                          color: _isStreaming
+                              ? _liveStatusColor
+                              : AppTheme.textMuted,
                         ),
                       ),
                     ],
                   ),
                 ),
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 2,
+                  ),
                   decoration: BoxDecoration(
                     color: Colors.black.withOpacity(0.75),
                     borderRadius: BorderRadius.circular(4),
@@ -502,7 +693,10 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
                   ),
                 ),
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 2,
+                  ),
                   decoration: BoxDecoration(
                     color: _isBackendReachable
                         ? AppTheme.successGreen.withOpacity(0.15)
@@ -515,7 +709,9 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
                       fontFamily: 'monospace',
                       fontSize: 9,
                       fontWeight: FontWeight.bold,
-                      color: _isBackendReachable ? AppTheme.successGreen : AppTheme.criticalRed,
+                      color: _isBackendReachable
+                          ? AppTheme.successGreen
+                          : AppTheme.criticalRed,
                     ),
                   ),
                 ),
@@ -525,15 +721,33 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
             DropdownButtonFormField<String>(
               value: _selectedBus,
               decoration: const InputDecoration(
-                contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                contentPadding: EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
                 border: OutlineInputBorder(),
               ),
               items: const [
-                DropdownMenuItem(value: 'Bus 1', child: Text('Bus 1 (Srinagar City Express)')),
-                DropdownMenuItem(value: 'Bus 2', child: Text('Bus 2 (Smart Corridor 2)')),
-                DropdownMenuItem(value: 'Bus 3', child: Text('Bus 3 (NH-44 Bypass)')),
-                DropdownMenuItem(value: 'Bus 4', child: Text('Bus 4 (Heritage Route)')),
-                DropdownMenuItem(value: 'Bus 5', child: Text('Bus 5 (Inter-District Link)')),
+                DropdownMenuItem(
+                  value: 'Bus 1',
+                  child: Text('Bus 1 (Srinagar City Express)'),
+                ),
+                DropdownMenuItem(
+                  value: 'Bus 2',
+                  child: Text('Bus 2 (Smart Corridor 2)'),
+                ),
+                DropdownMenuItem(
+                  value: 'Bus 3',
+                  child: Text('Bus 3 (NH-44 Bypass)'),
+                ),
+                DropdownMenuItem(
+                  value: 'Bus 4',
+                  child: Text('Bus 4 (Heritage Route)'),
+                ),
+                DropdownMenuItem(
+                  value: 'Bus 5',
+                  child: Text('Bus 5 (Inter-District Link)'),
+                ),
               ],
               onChanged: (val) {
                 if (val != null) setState(() => _selectedBus = val);
@@ -543,7 +757,9 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
             ElevatedButton(
               onPressed: _toggleLiveStream,
               style: ElevatedButton.styleFrom(
-                backgroundColor: _isStreaming ? AppTheme.criticalRed : AppTheme.goldAccent,
+                backgroundColor: _isStreaming
+                    ? AppTheme.criticalRed
+                    : AppTheme.goldAccent,
                 minimumSize: const Size(double.infinity, 44),
               ),
               child: Row(
@@ -551,7 +767,11 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
                 children: [
                   Icon(_isStreaming ? Icons.stop : Icons.radio, size: 18),
                   const SizedBox(width: 8),
-                  Text(_isStreaming ? 'STOP LIVE STREAM' : 'START LIVE CAMERA STREAM'),
+                  Text(
+                    _isStreaming
+                        ? 'STOP LIVE STREAM (${(_secondsElapsed ~/ 60).toString().padLeft(2, '0')}:${(_secondsElapsed % 60).toString().padLeft(2, '0')})'
+                        : 'START LIVE STREAM',
+                  ),
                 ],
               ),
             ),
@@ -566,9 +786,12 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
       children: [
         Expanded(
           child: _telemetryCard(
-            title: _telemetry.isRealGps ? 'PHONE GPS (LIVE)' : 'LOCATION SECTOR',
+            title: _telemetry.isRealGps
+                ? 'PHONE GPS (LIVE)'
+                : 'LOCATION SECTOR',
             value: _telemetry.locationName.split('·')[0],
-            sub: '${_telemetry.latitude.toStringAsFixed(4)}N, ${_telemetry.longitude.toStringAsFixed(4)}E',
+            sub:
+                '${_telemetry.latitude.toStringAsFixed(4)}N, ${_telemetry.longitude.toStringAsFixed(4)}E',
             icon: Icons.map,
           ),
         ),
@@ -577,7 +800,8 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
           child: _telemetryCard(
             title: 'SPEED / HEADING',
             value: '${_telemetry.speedKmh.toStringAsFixed(1)} km/h',
-            sub: 'Bearing: ${_telemetry.heading.toStringAsFixed(0)}° (${_telemetry.altitude.toStringAsFixed(0)}m)',
+            sub:
+                'Bearing: ${_telemetry.heading.toStringAsFixed(0)}° (${_telemetry.altitude.toStringAsFixed(0)}m)',
             icon: Icons.speed,
           ),
         ),
@@ -641,55 +865,24 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
     return Column(
       children: [
         OutlinedButton.icon(
-          onPressed: () async {
-            // Release camera before opening VideoRecordScreen so Android doesn't lock it
-            _heartbeatTimer?.cancel();
-            if (_isStreaming) {
-              setState(() => _isStreaming = false);
-              await _apiService.unregisterStream(_selectedBus);
-            }
-            await _cameraController?.dispose();
-            _cameraController = null;
-            if (mounted) setState(() => _cameraReady = false);
-
-            if (!mounted) return;
-            await Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (_) => VideoRecordScreen(
-                  busId: _selectedBus,
-                  telemetry: _telemetry,
-                ),
-              ),
-            );
-            _initCamera();
-          },
-          icon: const Icon(Icons.videocam, color: AppTheme.goldAccent),
+          onPressed: _isStreaming ? null : _pickAndUploadGalleryVideo,
+          icon: const Icon(Icons.upload_file, color: AppTheme.goldBright),
           label: const Text(
-            'RECORD VIDEO WITH GEOTAG & SEND TO MODEL',
-            style: TextStyle(color: AppTheme.textLight, fontSize: 11, fontWeight: FontWeight.bold),
+            'UPLOAD A VIDEO',
+            style: TextStyle(
+              color: AppTheme.textLight,
+              fontSize: 12,
+              fontWeight: FontWeight.bold,
+            ),
           ),
           style: OutlinedButton.styleFrom(
             side: const BorderSide(color: AppTheme.goldAccent),
-            minimumSize: const Size(double.infinity, 44),
-          ),
-        ),
-        const SizedBox(height: 10),
-        OutlinedButton.icon(
-          onPressed: _pickAndUploadGalleryVideo,
-          icon: const Icon(Icons.video_library, color: AppTheme.goldBright),
-          label: const Text(
-            'PICK & UPLOAD VIDEO FROM PHONE GALLERY',
-            style: TextStyle(color: AppTheme.textLight, fontSize: 11, fontWeight: FontWeight.bold),
-          ),
-          style: OutlinedButton.styleFrom(
-            side: const BorderSide(color: AppTheme.borderDark),
-            minimumSize: const Size(double.infinity, 44),
+            minimumSize: const Size(double.infinity, 46),
           ),
         ),
         const SizedBox(height: 10),
         Text(
-          'Live stream pushes annotated camera frames directly to the browser.\nRecorded or gallery videos upload with real phone GPS for 4-proof capture.',
+          'Start Live Stream opens the camera and sends live frames to the AI model with GPS.\nUpload a Video analyzes a saved road video with geotagging.',
           textAlign: TextAlign.center,
           style: TextStyle(
             fontSize: 10,
@@ -712,8 +905,16 @@ class ViewfinderPainter extends CustomPainter {
       ..color = const Color(0xFF334155)
       ..strokeWidth = 2.0;
 
-    canvas.drawLine(Offset(size.width * 0.45, size.height * 0.45), Offset(10, size.height), roadPaint);
-    canvas.drawLine(Offset(size.width * 0.55, size.height * 0.45), Offset(size.width - 10, size.height), roadPaint);
+    canvas.drawLine(
+      Offset(size.width * 0.45, size.height * 0.45),
+      Offset(10, size.height),
+      roadPaint,
+    );
+    canvas.drawLine(
+      Offset(size.width * 0.55, size.height * 0.45),
+      Offset(size.width - 10, size.height),
+      roadPaint,
+    );
 
     final bracketPaint = Paint()
       ..color = isStreaming ? AppTheme.goldBright : const Color(0xFF475569)
@@ -721,19 +922,52 @@ class ViewfinderPainter extends CustomPainter {
       ..style = PaintingStyle.stroke;
 
     const bLen = 16.0;
-    canvas.drawLine(const Offset(16, 26), const Offset(16 + bLen, 26), bracketPaint);
-    canvas.drawLine(const Offset(16, 26), const Offset(16, 26 + bLen), bracketPaint);
+    canvas.drawLine(
+      const Offset(16, 26),
+      const Offset(16 + bLen, 26),
+      bracketPaint,
+    );
+    canvas.drawLine(
+      const Offset(16, 26),
+      const Offset(16, 26 + bLen),
+      bracketPaint,
+    );
 
-    canvas.drawLine(Offset(size.width - 16, 26), Offset(size.width - 16 - bLen, 26), bracketPaint);
-    canvas.drawLine(Offset(size.width - 16, 26), Offset(size.width - 16, 26 + bLen), bracketPaint);
+    canvas.drawLine(
+      Offset(size.width - 16, 26),
+      Offset(size.width - 16 - bLen, 26),
+      bracketPaint,
+    );
+    canvas.drawLine(
+      Offset(size.width - 16, 26),
+      Offset(size.width - 16, 26 + bLen),
+      bracketPaint,
+    );
 
-    canvas.drawLine(Offset(16, size.height - 24), Offset(16 + bLen, size.height - 24), bracketPaint);
-    canvas.drawLine(Offset(16, size.height - 24), Offset(16, size.height - 24 - bLen), bracketPaint);
+    canvas.drawLine(
+      Offset(16, size.height - 24),
+      Offset(16 + bLen, size.height - 24),
+      bracketPaint,
+    );
+    canvas.drawLine(
+      Offset(16, size.height - 24),
+      Offset(16, size.height - 24 - bLen),
+      bracketPaint,
+    );
 
-    canvas.drawLine(Offset(size.width - 16, size.height - 24), Offset(size.width - 16 - bLen, size.height - 24), bracketPaint);
-    canvas.drawLine(Offset(size.width - 16, size.height - 24), Offset(size.width - 16, size.height - 24 - bLen), bracketPaint);
+    canvas.drawLine(
+      Offset(size.width - 16, size.height - 24),
+      Offset(size.width - 16 - bLen, size.height - 24),
+      bracketPaint,
+    );
+    canvas.drawLine(
+      Offset(size.width - 16, size.height - 24),
+      Offset(size.width - 16, size.height - 24 - bLen),
+      bracketPaint,
+    );
   }
 
   @override
-  bool shouldRepaint(covariant ViewfinderPainter oldDelegate) => oldDelegate.isStreaming != isStreaming;
+  bool shouldRepaint(covariant ViewfinderPainter oldDelegate) =>
+      oldDelegate.isStreaming != isStreaming;
 }

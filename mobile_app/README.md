@@ -12,16 +12,15 @@ Turns your mobile phone into an edge transit sensor node for pothole detection, 
    - Live telemetry: GPS latitude/longitude, speed (km/h), heading, altitude, and UTC timestamp.
    - Transit Bus node selector (Bus 1 - Bus 5).
 
-2. **MediaMTX RTSP / WebRTC Stream Ingestion**:
-   - Connects mobile camera stream to MediaMTX proxy (`rtsp://<server_ip>:8554/live/bus1`).
-   - Browser dashboard receives the stream natively via WebRTC (WHEP) or HLS.
+2. **Encoded Live Video**:
+   - Publishes the rear camera as H.264 over WebRTC WHIP to MediaMTX; no per-frame JPEG conversion or upload.
+   - MediaMTX relays the same video to the dashboard over WHEP and exposes it to YOLO over RTSP.
    - Continuous GPS telemetry heartbeat sent to the FastAPI backend.
 
-3. **Geotagged Video Recording & AI Inference**:
-   - Record road videos from your phone with precise GPS geotags and timestamps.
-   - Uploads directly to NagarDristhi Edge-AI server (`POST /api/upload_stream_video`).
-   - YOLO model automatically runs inference on the video.
-   - Automatically captures **at least 4 high-resolution proof images**.
+3. **Live Camera Stream & AI Inference**:
+   - Start a live stream to request 30 FPS camera capture and publish hardware-encoded H.264 video with GPS telemetry.
+   - Upload a saved road video directly to the NagarDristhi Edge-AI server (`POST /api/upload_stream_video`).
+   - YOLO model automatically analyzes uploaded videos and captures proof images for detected potholes.
    - Automatically files an official civic complaint for potholes with **risk score > 0.50**.
 
 4. **Complaint & Proof Dossier**:
@@ -51,8 +50,4 @@ flutter run -d linux
 ```
 
 ### 3. Server Configuration
-In the mobile app's **Settings (⚙)** screen:
-- **Server URL**: set to your computer's local IP, e.g. `http://192.168.1.50:8000` (or `http://10.0.2.2:8000` if using Android Emulator).
-- **MediaMTX Host**: set to your computer's IP where MediaMTX is running.
-- **RTSP Port**: `8554`
-- **WebRTC Port**: `8889`
+In the mobile app's **Settings (⚙)** screen, set **Server URL** to FastAPI (a tunnel URL works for signaling). On the server, set `MEDIAMTX_PUBLIC_HOST` to its public IP/DNS name and forward inbound UDP and TCP port `8189` to the server. `start_public_hub.sh` starts the bundled MediaMTX and FastAPI services; MediaMTX's RTSP port `8554` remains local for the YOLO worker.

@@ -237,104 +237,283 @@ const MonitoringView = window.MonitoringView = (() => {
     if (window.lucide) lucide.createIcons();
   }
 
-  function stopAllTilePollers() {
+  function stopAllTilePollers(prefix = 'tile:') {
     Object.keys(activeTilePollers).forEach(key => {
-      activeTilePollers[key].cancelled = true;
-      if (activeTilePollers[key].timer) clearTimeout(activeTilePollers[key].timer);
-      if (activeTilePollers[key].ws) {
-        try { activeTilePollers[key].ws.close(); } catch (_) {}
-      }
-      if (activeTilePollers[key].lastObjectUrl) {
-        try { URL.revokeObjectURL(activeTilePollers[key].lastObjectUrl); } catch (_) {}
-      }
-      delete activeTilePollers[key];
+      if (prefix && !key.startsWith(prefix)) return;
+      activeTilePollers[key].cleanup();
     });
   }
 
-  function startLiveFramePoller(busId, imgEl, intervalMs = 33, keyPrefix = 'tile') {
+  function startWhepPlayer(busId, videoEl, streamUrl, keyPrefix = 'tile') {
     const key = `${keyPrefix}:${busId}`;
-    if (activeTilePollers[key]) {
-      activeTilePollers[key].cancelled = true;
-      if (activeTilePollers[key].timer) clearTimeout(activeTilePollers[key].timer);
-      if (activeTilePollers[key].ws) {
-        try { activeTilePollers[key].ws.close(); } catch (_) {}
+    activeTilePollers[key]?.cleanup();
+    const state = {
+      cancelled: false,
+      pc: null,
+      sessionUrl: null,
+      fpsTimer: null,
+      frameWatchdogTimer: null,
+      disconnectTimer: null,
+      retryTimer: null,
+      retryDelay: 1000,
+      attempt: 0,
+      playFps: 0,
+      hasReceivedVideoFrame: false,
+      lastVideoFrameAt: 0,
+      answerReceivedAt: 0,
+    };
+    const tileStatus = keyPrefix === 'tile'
+      ? videoEl.closest('.tile-viewport')?.querySelector('.tile-video-status')
+      : null;
+    const setTileStatus = message => {
+      if (!tileStatus) return;
+      tileStatus.textContent = message;
+      tileStatus.hidden = !message;
+    };
+    const syncVideoOrientation = () => {
+      const { videoWidth, videoHeight } = videoEl;
+      if (!videoWidth || !videoHeight) return;
+      const orientation = videoHeight > videoWidth ? 'portrait' : 'landscape';
+      videoEl.dataset.videoOrientation = orientation;
+      const viewport = videoEl.closest('.tile-viewport, .live-video-viewport');
+      if (!viewport) return;
+      viewport.dataset.videoOrientation = orientation;
+      viewport.style.aspectRatio = `${videoWidth} / ${videoHeight}`;
+      if (viewport.classList.contains('tile-viewport')) {
+        if (orientation === 'portrait') {
+          const maxHeight = 420;
+          const availableWidth = viewport.parentElement?.clientWidth || viewport.clientWidth;
+          if (availableWidth > 0) {
+            const height = Math.min(maxHeight, availableWidth * videoHeight / videoWidth);
+            viewport.style.width = `${height * videoWidth / videoHeight}px`;
+            viewport.style.height = `${height}px`;
+            viewport.style.marginInline = 'auto';
+          }
+        } else {
+          viewport.style.width = '';
+          viewport.style.height = '';
+          viewport.style.marginInline = '';
+        }
+      } else if (viewport.classList.contains('live-video-viewport')) {
+        if (orientation === 'portrait') {
+          const maxHeight = Math.min(window.innerHeight * 0.65, 640);
+          const availableWidth = viewport.parentElement?.clientWidth || viewport.clientWidth;
+          const height = availableWidth > 0
+            ? Math.min(maxHeight, availableWidth * videoHeight / videoWidth)
+            : maxHeight;
+          viewport.style.width = `${height * videoWidth / videoHeight}px`;
+          viewport.style.height = `${height}px`;
+          viewport.style.marginInline = 'auto';
+        } else {
+          viewport.style.width = '100%';
+          viewport.style.height = '';
+          viewport.style.marginInline = '';
+        }
       }
-      if (activeTilePollers[key].lastObjectUrl) {
-        try { URL.revokeObjectURL(activeTilePollers[key].lastObjectUrl); } catch (_) {}
-      }
-    }
-    const state = { cancelled: false, timer: null, ws: null, lastObjectUrl: null };
-    activeTilePollers[key] = state;
+    };
+    videoEl.addEventListener('loadedmetadata', syncVideoOrientation);
+    videoEl.addEventListener('resize', syncVideoOrientation);
+    window.addEventListener('resize', syncVideoOrientation);
 
+    const closeSession = () => {
+      if (!state.sessionUrl) return;
+      const sessionUrl = state.sessionUrl;
+      state.sessionUrl = null;
+      fetch(sessionUrl, { method: 'DELETE', keepalive: true }).catch(() => {});
+    };
     const cleanup = () => {
+      if (state.cancelled) return;
       state.cancelled = true;
-      if (state.timer) clearTimeout(state.timer);
-      if (state.ws) {
-        try { state.ws.close(); } catch (_) {}
-        state.ws = null;
+      state.attempt += 1;
+      if (state.retryTimer) clearTimeout(state.retryTimer);
+      if (state.fpsTimer) clearInterval(state.fpsTimer);
+      if (state.frameWatchdogTimer) clearInterval(state.frameWatchdogTimer);
+      if (state.disconnectTimer) clearTimeout(state.disconnectTimer);
+      closeSession();
+      if (state.pc) {
+        state.pc.close();
+        state.pc = null;
       }
-      if (state.lastObjectUrl) {
-        try { URL.revokeObjectURL(state.lastObjectUrl); } catch (_) {}
-        state.lastObjectUrl = null;
-      }
+      videoEl.removeEventListener('loadedmetadata', syncVideoOrientation);
+      videoEl.removeEventListener('resize', syncVideoOrientation);
+      window.removeEventListener('resize', syncVideoOrientation);
+      videoEl.srcObject = null;
+      setTileStatus('');
       delete activeTilePollers[key];
     };
+    state.cleanup = cleanup;
+    activeTilePollers[key] = state;
 
-    const startHttpFallback = () => {
-      if (state.cancelled || !document.body.contains(imgEl)) {
-        cleanup();
-        return;
+    const scheduleRetry = (error, peer, attempt) => {
+      if (state.cancelled || attempt !== state.attempt || state.retryTimer) return;
+      state.attempt += 1;
+      console.warn(`WHEP stream for ${busId} is not ready; retrying:`, error);
+      closeSession();
+      if (state.pc === peer) state.pc = null;
+      if (peer) peer.close();
+      if (state.fpsTimer) {
+        clearInterval(state.fpsTimer);
+        state.fpsTimer = null;
       }
-      const url = `${DataLayer.BACKEND_URL}/api/stream/latest_frame/${encodeURIComponent(busId)}?t=${Date.now()}`;
-      const preloader = new Image();
-      preloader.onload = () => {
-        if (state.cancelled || !document.body.contains(imgEl)) return;
-        imgEl.src = preloader.src;
-        state.timer = setTimeout(startHttpFallback, Math.max(33, intervalMs));
-      };
-      preloader.onerror = () => {
-        if (state.cancelled || !document.body.contains(imgEl)) return;
-        state.timer = setTimeout(startHttpFallback, 400);
-      };
-      preloader.src = url;
+      if (state.frameWatchdogTimer) {
+        clearInterval(state.frameWatchdogTimer);
+        state.frameWatchdogTimer = null;
+      }
+      if (state.disconnectTimer) {
+        clearTimeout(state.disconnectTimer);
+        state.disconnectTimer = null;
+      }
+      videoEl.srcObject = null;
+      videoEl.dataset.streamError = error.message;
+      setTileStatus('Reconnecting live video…');
+      const delay = state.retryDelay;
+      state.retryDelay = Math.min(state.retryDelay * 2, 5000);
+      state.retryTimer = setTimeout(() => {
+        state.retryTimer = null;
+        connect();
+      }, delay);
     };
 
-    try {
-      const wsBase = DataLayer.BACKEND_URL.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
-      const ws = new WebSocket(`${wsBase}/ws/stream/view/${encodeURIComponent(busId)}`);
-      ws.binaryType = 'blob';
-      state.ws = ws;
+    const connect = async () => {
+      const attempt = ++state.attempt;
+      state.hasReceivedVideoFrame = false;
+      state.lastVideoFrameAt = 0;
+      state.answerReceivedAt = 0;
+      setTileStatus('Connecting to live video…');
+      let peer;
+      try {
+        peer = new RTCPeerConnection({
+          iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+        });
+        state.pc = peer;
+        peer.addTransceiver('video', { direction: 'recvonly' });
+        peer.ontrack = event => {
+          if (state.cancelled || attempt !== state.attempt) return;
+          videoEl.srcObject = event.streams[0] || new MediaStream([event.track]);
+          setTileStatus('Waiting for video frames…');
+          videoEl.play().catch(error => {
+            console.warn('WHEP video playback failed:', error);
+            scheduleRetry(error, peer, attempt);
+          });
+        };
+        peer.onconnectionstatechange = () => {
+          if (peer.connectionState === 'failed') {
+            scheduleRetry(new Error('WebRTC playback connection failed.'), peer, attempt);
+          } else if (peer.connectionState === 'disconnected') {
+            if (!state.disconnectTimer) {
+              state.disconnectTimer = setTimeout(() => {
+                state.disconnectTimer = null;
+                if (peer.connectionState === 'disconnected') {
+                  scheduleRetry(new Error('WebRTC playback disconnected.'), peer, attempt);
+                }
+              }, 5000);
+            }
+          } else if (peer.connectionState === 'connected' && state.disconnectTimer) {
+            clearTimeout(state.disconnectTimer);
+            state.disconnectTimer = null;
+          }
+        };
 
-      ws.onmessage = (evt) => {
-        if (state.cancelled || !document.body.contains(imgEl)) {
-          cleanup();
+        const offer = await peer.createOffer();
+        await peer.setLocalDescription(offer);
+        if (peer.iceGatheringState !== 'complete') {
+          await new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => {
+              peer.removeEventListener('icegatheringstatechange', checkGathering);
+              reject(new Error('ICE gathering timed out.'));
+            }, 12000);
+            const checkGathering = () => {
+              if (peer.iceGatheringState === 'complete') {
+                clearTimeout(timeout);
+                peer.removeEventListener('icegatheringstatechange', checkGathering);
+                resolve();
+              }
+            };
+            peer.addEventListener('icegatheringstatechange', checkGathering);
+            checkGathering();
+          });
+        }
+
+        const fallbackPath = `/api/mediamtx/live/${encodeURIComponent(busId.toLowerCase().replace(/[^a-z0-9_-]/g, ''))}/whep`;
+        const endpoint = new URL(streamUrl || fallbackPath, DataLayer.BACKEND_URL);
+        const response = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/sdp' },
+          body: peer.localDescription.sdp,
+        });
+        if (!response.ok) {
+          throw new Error(`MediaMTX WHEP request failed (${response.status}): ${await response.text()}`);
+        }
+        const location = response.headers.get('Location');
+        if (!location) throw new Error('MediaMTX WHEP response omitted its session URL.');
+        const sessionUrl = new URL(location, endpoint).toString();
+        if (state.cancelled || attempt !== state.attempt) {
+          fetch(sessionUrl, { method: 'DELETE', keepalive: true }).catch(() => {});
           return;
         }
-        if (evt.data instanceof Blob) {
-          const nextUrl = URL.createObjectURL(evt.data);
-          imgEl.src = nextUrl;
-          if (state.lastObjectUrl) {
-            URL.revokeObjectURL(state.lastObjectUrl);
+        state.sessionUrl = sessionUrl;
+        await peer.setRemoteDescription({
+          type: 'answer',
+          sdp: await response.text(),
+        });
+        if (state.cancelled || attempt !== state.attempt) return;
+        delete videoEl.dataset.streamError;
+        state.answerReceivedAt = performance.now();
+        state.frameWatchdogTimer = setInterval(() => {
+          if (state.cancelled || attempt !== state.attempt) return;
+          const lastFrameAt = state.hasReceivedVideoFrame
+            ? state.lastVideoFrameAt
+            : state.answerReceivedAt;
+          if (performance.now() - lastFrameAt >= 8000) {
+            scheduleRetry(
+              new Error(state.hasReceivedVideoFrame
+                ? 'Video playback stopped receiving frames.'
+                : 'No video frames arrived after WHEP connected.'),
+              peer,
+              attempt,
+            );
           }
-          state.lastObjectUrl = nextUrl;
-        }
-      };
+        }, 2000);
 
-      ws.onerror = () => {
-        if (!state.cancelled) {
-          try { ws.close(); } catch (_) {}
+        if (typeof videoEl.requestVideoFrameCallback === 'function') {
+          let frameCount = 0;
+          let windowStart = performance.now();
+          const countVideoFrame = now => {
+            if (state.cancelled || attempt !== state.attempt) return;
+            state.hasReceivedVideoFrame = true;
+            state.lastVideoFrameAt = now;
+            state.retryDelay = 1000;
+            setTileStatus('');
+            frameCount += 1;
+            const elapsed = now - windowStart;
+            if (elapsed >= 1000) {
+              state.playFps = frameCount * 1000 / elapsed;
+              frameCount = 0;
+              windowStart = now;
+            }
+            videoEl.requestVideoFrameCallback(countVideoFrame);
+          };
+          videoEl.requestVideoFrameCallback(countVideoFrame);
+        } else {
+          let previousFrames = 0;
+          state.fpsTimer = setInterval(() => {
+            const frames = videoEl.getVideoPlaybackQuality?.().totalVideoFrames || 0;
+            state.playFps = frames - previousFrames;
+            if (frames > previousFrames) {
+              state.hasReceivedVideoFrame = true;
+              state.lastVideoFrameAt = performance.now();
+              state.retryDelay = 1000;
+              setTileStatus('');
+            }
+            previousFrames = frames;
+          }, 1000);
         }
-      };
+      } catch (error) {
+        scheduleRetry(error, peer, attempt);
+      }
+    };
 
-      ws.onclose = () => {
-        if (state.ws === ws) state.ws = null;
-        if (!state.cancelled && document.body.contains(imgEl)) {
-          state.timer = setTimeout(startHttpFallback, 150);
-        }
-      };
-    } catch (_) {
-      startHttpFallback();
-    }
+    connect();
 
     return cleanup;
   }
@@ -363,7 +542,7 @@ const MonitoringView = window.MonitoringView = (() => {
           <span style="color:#FDA4AF;">NO LIVE BUSES CONNECTED · 0 / 5 NODES STREAMING</span>
         `;
         bannerDesc.innerHTML = `
-          Awaiting live stream from mobile app (<code style="color:#FBBF24;">Start Live Stream</code> or <code style="color:#FBBF24;">Record Video with Geotag</code>). Click any bus tile to inspect.
+          Awaiting live stream from mobile app (<code style="color:#FBBF24;">Start Live Stream</code>) or upload a road video for analysis. Click any bus tile to inspect.
         `;
       }
     }
@@ -371,13 +550,32 @@ const MonitoringView = window.MonitoringView = (() => {
     const gridEl = containerEl.querySelector('#camera-grid');
     if (!gridEl) return;
 
-    stopAllTilePollers();
-    gridEl.innerHTML = '';
-
-    buses.forEach(bus => {
-      const tile = createCameraTile(bus);
-      gridEl.appendChild(tile);
+    const existingTiles = gridEl.querySelectorAll('.camera-tile');
+    const canPatchInPlace = existingTiles.length === buses.length && buses.every(bus => {
+      const cleanId = bus.id.replace(/\s+/g, '');
+      const el = gridEl.querySelector(`#tile-${cleanId}`);
+      return el && el.dataset.online === (bus.status === 'online' ? '1' : '0');
     });
+
+    if (canPatchInPlace) {
+      buses.forEach(bus => {
+        const cleanId = bus.id.replace(/\s+/g, '');
+        const el = gridEl.querySelector(`#tile-${cleanId}`);
+        if (!el) return;
+        const coordsSpan = el.querySelector('.tile-coords span');
+        const speedEl = el.querySelector('.tile-speed');
+        if (coordsSpan) coordsSpan.textContent = `${bus.lat.toFixed(4)}°N, ${bus.lng.toFixed(4)}°E`;
+        if (speedEl) speedEl.textContent = bus.status === 'online' ? `${Number(bus.speed || 0).toFixed(1)} KM/H` : '0.0 KM/H';
+      });
+    } else {
+      stopAllTilePollers('tile:');
+      gridEl.innerHTML = '';
+
+      buses.forEach(bus => {
+        const tile = createCameraTile(bus);
+        gridEl.appendChild(tile);
+      });
+    }
 
     const initialEvents = await DataLayer.getEvents();
     renderInitialTicker(initialEvents.slice(0, 15));
@@ -389,6 +587,7 @@ const MonitoringView = window.MonitoringView = (() => {
     const tile = document.createElement('div');
     tile.className = 'camera-tile interactive-card';
     tile.id = `tile-${bus.id.replace(/\s+/g, '')}`;
+    tile.dataset.online = bus.status === 'online' ? '1' : '0';
     tile.style.cursor = 'pointer';
     tile.title = `Click to open wide real-time AI view for ${bus.id}`;
 
@@ -412,7 +611,7 @@ const MonitoringView = window.MonitoringView = (() => {
 
       <div class="tile-viewport">
         ${isOnline && !bus.isLocalDemo
-          ? `<img id="live-img-${cleanId}" src="${DataLayer.BACKEND_URL}/api/stream/latest_frame/${encodeURIComponent(bus.id)}?t=${Date.now()}" class="tile-canvas" style="width:100%; height:100%; object-fit:cover; background:#0B0F19;" alt="Live Mobile Feed" />`
+          ? `<video id="live-video-${cleanId}" class="tile-canvas" style="width:100%; height:100%; object-fit:contain; background:#0B0F19;" autoplay muted playsinline></video><div class="tile-video-status">Connecting to live video…</div>`
           : `<canvas id="canvas-${cleanId}" class="tile-canvas" width="400" height="250"></canvas>`
         }
         
@@ -453,8 +652,8 @@ const MonitoringView = window.MonitoringView = (() => {
 
     setTimeout(() => {
       if (isOnline && !bus.isLocalDemo) {
-        const imgEl = tile.querySelector(`#live-img-${cleanId}`);
-        if (imgEl) startLiveFramePoller(bus.id, imgEl, 120, 'tile');
+        const videoEl = tile.querySelector(`#live-video-${cleanId}`);
+        if (videoEl) startWhepPlayer(bus.id, videoEl, bus.streamUrl, 'tile');
       } else {
         const canvas = tile.querySelector(`#canvas-${cleanId}`);
         if (canvas) {
@@ -580,26 +779,28 @@ const MonitoringView = window.MonitoringView = (() => {
     const isOnline = bus.status === 'online';
     const bodyHtml = `
       <div style="display:grid; grid-template-columns: minmax(0, 2.2fr) minmax(260px, 1fr); gap:18px; align-items:start;">
-        <!-- Left: Wide Annotated Live Video Feed -->
+        <!-- Left: Direct live camera feed -->
         <div style="background:#070B14; border:1px solid #334155; border-radius:10px; overflow:hidden; position:relative;">
-          <div style="display:flex; justify-content:space-between; align-items:center; padding:10px 14px; background:#0F172A; border-bottom:1px solid #1E293B;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; padding:10px 14px; background:#0F172A; border-bottom:1px solid #1E293B;">
             <div style="display:flex; align-items:center; gap:8px; color:#F8FAFC; font-weight:700; font-size:13px;">
               <span id="modal-live-dot" class="pulse-dot ${isOnline ? '' : 'pulse-disconnected'}"></span>
               <span>${bus.id} · ${bus.plateOrLabel}</span>
             </div>
-            <div style="display:flex; align-items:center; gap:10px; font-family:var(--font-mono); font-size:11px;">
-              <span id="modal-fps-badge" style="background:#1E293B; color:#D4AF37; padding:3px 8px; border-radius:4px; border:1px solid #334155;">
-                ${isOnline ? 'LIVE AI · -- FPS' : 'STANDBY'}
+            <div style="display:flex; align-items:center; justify-content:flex-end; flex-wrap:wrap; gap:6px; font-family:var(--font-mono); font-size:10px;">
+              <span id="modal-video-fps-badge" title="Frames rendered by the browser video decoder" style="background:#1E293B; color:#D4AF37; padding:3px 7px; border-radius:4px; border:1px solid #334155;">
+                ${isOnline ? 'PLAY · -- FPS' : 'STANDBY'}
               </span>
-              <span id="modal-frames-badge" style="color:#94A3B8;">FRAMES: 0</span>
+              <span id="modal-ai-fps-badge" style="background:#1E293B; color:#94A3B8; padding:3px 7px; border-radius:4px; border:1px solid #334155;">
+                ${isOnline ? 'AI · -- FPS' : ''}
+              </span>
+              <span id="modal-frames-badge" style="color:#94A3B8;">AI FRAMES: 0</span>
             </div>
           </div>
 
-          <div style="position:relative; width:100%; aspect-ratio:16/9; background:#050811; display:flex; align-items:center; justify-content:center;">
-            <img id="modal-live-stream-img"
-                 src="${DataLayer.BACKEND_URL}/api/stream/latest_frame/${encodeURIComponent(bus.id)}?t=${Date.now()}"
-                 style="width:100%; height:100%; object-fit:contain; display:block;"
-                 alt="Live AI Stream" />
+          <div class="live-video-viewport" style="position:relative; width:100%; background:#050811; display:flex; align-items:center; justify-content:center;">
+            <video id="modal-live-stream-video"
+                   style="width:100%; height:100%; object-fit:contain; display:block;"
+                   autoplay muted playsinline></video>
             <div id="modal-detection-pill" style="display:none; position:absolute; top:14px; right:14px; background:rgba(220,38,38,0.92); color:#FFF; font-family:var(--font-mono); font-size:11px; font-weight:700; padding:6px 12px; border-radius:6px; border:1px solid #FCA5A5; box-shadow:0 4px 12px rgba(0,0,0,0.4);">
               POTHOLE DETECTED
             </div>
@@ -618,7 +819,7 @@ const MonitoringView = window.MonitoringView = (() => {
               YOLOv11 REAL-TIME INFERENCE
             </div>
             <div id="modal-ai-status-text" style="font-size:12px; color:#E2E8F0; line-height:1.5;">
-              ${isOnline ? 'Receiving live frames & running pothole detection...' : 'Bus node is on standby. Start streaming from the mobile app to view live AI inference.'}
+              ${isOnline ? 'Playing the encoded live stream while YOLO analyzes the RTSP source...' : 'Bus node is on standby. Start streaming from the mobile app to view live AI inference.'}
             </div>
           </div>
 
@@ -657,14 +858,16 @@ const MonitoringView = window.MonitoringView = (() => {
       });
     }
 
-    const modalImg = document.getElementById('modal-live-stream-img');
-    const stopImgPoller = modalImg ? startLiveFramePoller(bus.id, modalImg, 70, 'modal') : () => {};
+    const modalVideo = document.getElementById('modal-live-stream-video');
+    const stopWhepPlayer = modalVideo
+      ? startWhepPlayer(bus.id, modalVideo, bus.streamUrl, 'modal')
+      : () => {};
 
     let telemetryStopped = false;
     const pollTelemetry = async () => {
       if (telemetryStopped) return;
       const data = await DataLayer.getStreamTelemetry(bus.id);
-      if (telemetryStopped || !document.getElementById('modal-live-stream-img')) return;
+      if (telemetryStopped || !document.getElementById('modal-live-stream-video')) return;
 
       if (data) {
         const tel = data.telemetry || {};
@@ -672,7 +875,8 @@ const MonitoringView = window.MonitoringView = (() => {
         const active = !!data.active;
 
         const dot = document.getElementById('modal-live-dot');
-        const fpsBadge = document.getElementById('modal-fps-badge');
+        const videoFpsBadge = document.getElementById('modal-video-fps-badge');
+        const aiFpsBadge = document.getElementById('modal-ai-fps-badge');
         const framesBadge = document.getElementById('modal-frames-badge');
         const gpsEl = document.getElementById('modal-gps-readout');
         const speedEl = document.getElementById('modal-speed-readout');
@@ -684,8 +888,19 @@ const MonitoringView = window.MonitoringView = (() => {
         const compEl = document.getElementById('modal-complaint-link');
 
         if (dot) dot.className = `pulse-dot ${active ? '' : 'pulse-disconnected'}`;
-        if (fpsBadge) fpsBadge.textContent = active ? `LIVE AI · ${(tel.fps || 0).toFixed(1)} FPS` : 'STANDBY';
-        if (framesBadge) framesBadge.textContent = `FRAMES: ${tel.frames_received || 0}`;
+        const inferenceFps = Number(tel.inference_fps || 0);
+        const viewerState = activeTilePollers[`modal:${bus.id}`];
+        if (videoFpsBadge) {
+          videoFpsBadge.textContent = active
+            ? `PLAY · ${(viewerState?.playFps || 0).toFixed(1)} FPS`
+            : 'STANDBY';
+        }
+        if (aiFpsBadge) {
+          aiFpsBadge.textContent = active
+            ? `AI · ${inferenceFps.toFixed(1)} FPS`
+            : '';
+        }
+        if (framesBadge) framesBadge.textContent = `AI FRAMES: ${tel.frames_received || 0}`;
         if (stream && gpsEl) gpsEl.textContent = `GPS: ${Number(stream.lat || bus.lat).toFixed(5)}°N, ${Number(stream.lng || bus.lng).toFixed(5)}°E`;
         if (stream && speedEl) speedEl.textContent = `${Number(stream.speed || 0).toFixed(1)} KM/H`;
 
@@ -704,8 +919,8 @@ const MonitoringView = window.MonitoringView = (() => {
         if (aiText) {
           aiText.textContent = active
             ? (dets.length > 0
-                ? `Active hazard detected! Capturing geotagged proof frames...`
-                : `Model scanning live road feed (${tel.frames_received || 0} frames analyzed).`)
+              ? `Hazard detected. Browser playback ${(viewerState?.playFps || 0).toFixed(1)} FPS · YOLO inference ${inferenceFps.toFixed(1)} FPS.`
+              : `Browser playback ${(viewerState?.playFps || 0).toFixed(1)} FPS · YOLO inference ${inferenceFps.toFixed(1)} FPS · ${tel.frames_received || 0} AI frames processed.`)
             : 'Stream stopped / standby. Start live stream from mobile app.';
         }
 
@@ -745,7 +960,7 @@ const MonitoringView = window.MonitoringView = (() => {
     const cleanup = () => {
       telemetryStopped = true;
       clearInterval(telInterval);
-      stopImgPoller();
+      stopWhepPlayer();
       window.removeEventListener('nagardristhi:modalClosed', cleanup);
     };
     activeModalCleanup = cleanup;

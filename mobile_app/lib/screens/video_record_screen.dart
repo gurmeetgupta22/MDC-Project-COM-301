@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:io';
+
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
+
 import '../theme/app_theme.dart';
 import '../services/location_service.dart';
 import '../services/api_service.dart';
@@ -65,8 +67,9 @@ class _VideoRecordScreenState extends State<VideoRecordScreen> {
       );
       final controller = CameraController(
         backCam,
-        ResolutionPreset.low,
+        ResolutionPreset.medium,
         enableAudio: false,
+        fps: 30,
         imageFormatGroup: ImageFormatGroup.yuv420,
       );
       await controller.initialize();
@@ -150,27 +153,53 @@ class _VideoRecordScreenState extends State<VideoRecordScreen> {
         }
       });
 
-      await _liveStreamService.start(
-        controller: _cameraController!,
-        busId: widget.busId,
-        initialTelemetry: _liveTelemetry,
-        onAck: (res) {
-          if (!mounted || !_isRecording) return;
-          setState(() {
-            _framesStreamed = (res['frames_received'] as num?)?.toInt() ?? (_framesStreamed + 5);
-            final dets = (res['potholes_detected'] as num?)?.toInt() ?? 0;
-            final conf = (res['max_conf'] as num?)?.toDouble() ?? 0.0;
-            if (dets > 0) {
-              _potholesDetected += dets;
-              _lastMaxConf = conf;
+      try {
+        await _liveStreamService.start(
+          controller: _cameraController!,
+          busId: widget.busId,
+          initialTelemetry: _liveTelemetry,
+          onAck: (res) {
+            if (!mounted || !_isRecording) return;
+            setState(() {
+              _framesStreamed =
+                  (res['frames_received'] as num?)?.toInt() ??
+                  (_framesStreamed + 5);
+              final dets = (res['potholes_detected'] as num?)?.toInt() ?? 0;
+              final conf = (res['max_conf'] as num?)?.toDouble() ?? 0.0;
+              if (dets > 0) {
+                _potholesDetected += dets;
+                _lastMaxConf = conf;
+              }
+              if (res['proof_saved'] == true) {
+                _proofSetsSaved++;
+                _lastComplaintId = res['complaint_id']?.toString();
+              }
+            });
+          },
+          onError: (error) async {
+            _recordTimer?.cancel();
+            _heartbeatTimer?.cancel();
+            await _apiService.unregisterStream(widget.busId);
+            if (mounted) {
+              setState(() => _isRecording = false);
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text('Live stream stopped: $error')),
+              );
             }
-            if (res['proof_saved'] == true) {
-              _proofSetsSaved++;
-              _lastComplaintId = res['complaint_id']?.toString();
-            }
-          });
-        },
-      );
+          },
+        );
+      } catch (error) {
+        _recordTimer?.cancel();
+        _heartbeatTimer?.cancel();
+        await _liveStreamService.stop(_cameraController);
+        await _apiService.unregisterStream(widget.busId);
+        if (mounted) {
+          setState(() => _isRecording = false);
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Failed to start stream: $error')),
+          );
+        }
+      }
     }
   }
 
@@ -194,7 +223,11 @@ class _VideoRecordScreenState extends State<VideoRecordScreen> {
           'Auto-Proof Sets Collected: $_proofSetsSaved\n'
           '${_lastComplaintId != null ? "Latest Complaint: $_lastComplaintId\n" : ""}'
           'Local Storage Used: 0 MB (Temp frames cleared)',
-          style: const TextStyle(fontSize: 12, height: 1.5, color: AppTheme.textLight),
+          style: const TextStyle(
+            fontSize: 12,
+            height: 1.5,
+            color: AppTheme.textLight,
+          ),
         ),
         actions: [
           TextButton(
@@ -202,7 +235,10 @@ class _VideoRecordScreenState extends State<VideoRecordScreen> {
               Navigator.pop(ctx);
               Navigator.pop(context);
             },
-            child: const Text('DONE', style: TextStyle(color: AppTheme.goldAccent)),
+            child: const Text(
+              'DONE',
+              style: TextStyle(color: AppTheme.goldAccent),
+            ),
           ),
         ],
       ),
@@ -238,9 +274,8 @@ class _VideoRecordScreenState extends State<VideoRecordScreen> {
     } catch (e) {
       if (mounted) {
         setState(() => _isUploading = false);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Video upload failed: $e')),
-        );
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Video upload failed: $e')));
       }
     }
   }
@@ -252,13 +287,19 @@ class _VideoRecordScreenState extends State<VideoRecordScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: AppTheme.surfaceDark,
-        title: const Text('4 PROOFS CAPTURED',
-            style: TextStyle(fontSize: 14, color: AppTheme.successGreen)),
+        title: const Text(
+          '4 PROOFS CAPTURED',
+          style: TextStyle(fontSize: 14, color: AppTheme.successGreen),
+        ),
         content: Text(
           'Complaint ID: ${complaint['id'] ?? 'CMP-NEW'}\n'
           'Potholes Detected: ${complaint['pothole_count'] ?? 3}\n'
           'Captured Proofs: ${proofs.length}',
-          style: const TextStyle(fontSize: 12, height: 1.4, color: AppTheme.textLight),
+          style: const TextStyle(
+            fontSize: 12,
+            height: 1.4,
+            color: AppTheme.textLight,
+          ),
         ),
         actions: [
           TextButton(
@@ -266,7 +307,10 @@ class _VideoRecordScreenState extends State<VideoRecordScreen> {
               Navigator.pop(ctx);
               Navigator.pop(context);
             },
-            child: const Text('DONE', style: TextStyle(color: AppTheme.goldAccent)),
+            child: const Text(
+              'DONE',
+              style: TextStyle(color: AppTheme.goldAccent),
+            ),
           ),
         ],
       ),
@@ -285,7 +329,9 @@ class _VideoRecordScreenState extends State<VideoRecordScreen> {
           IconButton(
             icon: const Icon(Icons.video_library, color: AppTheme.goldAccent),
             tooltip: 'Pick from Gallery',
-            onPressed: _isRecording ? null : () => _pickVideoFallback(ImageSource.gallery),
+            onPressed: _isRecording
+                ? null
+                : () => _pickVideoFallback(ImageSource.gallery),
           ),
         ],
       ),
@@ -300,7 +346,11 @@ class _VideoRecordScreenState extends State<VideoRecordScreen> {
               child: const Center(
                 child: Text(
                   'INITIALIZING CAMERA OR PICK GALLERY VIDEO',
-                  style: TextStyle(fontFamily: 'monospace', fontSize: 11, color: AppTheme.textMuted),
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 11,
+                    color: AppTheme.textMuted,
+                  ),
                 ),
               ),
             ),
@@ -316,12 +366,17 @@ class _VideoRecordScreenState extends State<VideoRecordScreen> {
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
                     Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
                       decoration: BoxDecoration(
                         color: Colors.black87,
                         borderRadius: BorderRadius.circular(4),
                         border: Border.all(
-                          color: _isRecording ? AppTheme.criticalRed : AppTheme.borderDark,
+                          color: _isRecording
+                              ? AppTheme.criticalRed
+                              : AppTheme.borderDark,
                         ),
                       ),
                       child: Row(
@@ -330,13 +385,17 @@ class _VideoRecordScreenState extends State<VideoRecordScreen> {
                             width: 10,
                             height: 10,
                             decoration: BoxDecoration(
-                              color: _isRecording ? AppTheme.criticalRed : Colors.grey,
+                              color: _isRecording
+                                  ? AppTheme.criticalRed
+                                  : Colors.grey,
                               shape: BoxShape.circle,
                             ),
                           ),
                           const SizedBox(width: 8),
                           Text(
-                            _isRecording ? 'LIVE AI $mins:$secs' : 'READY $mins:$secs',
+                            _isRecording
+                                ? 'LIVE AI $mins:$secs'
+                                : 'READY $mins:$secs',
                             style: const TextStyle(
                               fontFamily: 'monospace',
                               fontWeight: FontWeight.bold,
@@ -347,7 +406,10 @@ class _VideoRecordScreenState extends State<VideoRecordScreen> {
                       ),
                     ),
                     Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
                       decoration: BoxDecoration(
                         color: Colors.black87,
                         borderRadius: BorderRadius.circular(4),
@@ -367,18 +429,27 @@ class _VideoRecordScreenState extends State<VideoRecordScreen> {
                   const SizedBox(height: 8),
                   Container(
                     width: double.infinity,
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
                     decoration: BoxDecoration(
                       color: Colors.black.withOpacity(0.8),
                       borderRadius: BorderRadius.circular(6),
-                      border: Border.all(color: AppTheme.goldAccent.withOpacity(0.6)),
+                      border: Border.all(
+                        color: AppTheme.goldAccent.withOpacity(0.6),
+                      ),
                     ),
                     child: Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
                         Text(
                           'FRAMES: $_framesStreamed',
-                          style: const TextStyle(fontFamily: 'monospace', fontSize: 11, color: Colors.white),
+                          style: const TextStyle(
+                            fontFamily: 'monospace',
+                            fontSize: 11,
+                            color: Colors.white,
+                          ),
                         ),
                         Text(
                           'POTHOLES: $_potholesDetected',
@@ -386,12 +457,18 @@ class _VideoRecordScreenState extends State<VideoRecordScreen> {
                             fontFamily: 'monospace',
                             fontSize: 11,
                             fontWeight: FontWeight.bold,
-                            color: _potholesDetected > 0 ? AppTheme.criticalRed : AppTheme.successGreen,
+                            color: _potholesDetected > 0
+                                ? AppTheme.criticalRed
+                                : AppTheme.successGreen,
                           ),
                         ),
                         Text(
                           'PROOFS: ${_proofSetsSaved * 4}',
-                          style: const TextStyle(fontFamily: 'monospace', fontSize: 11, color: AppTheme.goldBright),
+                          style: const TextStyle(
+                            fontFamily: 'monospace',
+                            fontSize: 11,
+                            color: AppTheme.goldBright,
+                          ),
                         ),
                       ],
                     ),
@@ -401,7 +478,11 @@ class _VideoRecordScreenState extends State<VideoRecordScreen> {
                       padding: const EdgeInsets.only(top: 6),
                       child: Text(
                         'Latest AI Risk Score: ${_lastMaxConf.toStringAsFixed(2)} (Zero Local Storage Used)',
-                        style: const TextStyle(fontFamily: 'monospace', fontSize: 10, color: AppTheme.goldAccent),
+                        style: const TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: 10,
+                          color: AppTheme.goldAccent,
+                        ),
                       ),
                     ),
                 ],
@@ -420,7 +501,10 @@ class _VideoRecordScreenState extends State<VideoRecordScreen> {
                     SizedBox(height: 16),
                     Text(
                       'Processing Gallery Video & Extracting 4 Proofs...',
-                      style: TextStyle(fontFamily: 'monospace', color: AppTheme.goldBright),
+                      style: TextStyle(
+                        fontFamily: 'monospace',
+                        color: AppTheme.goldBright,
+                      ),
                     ),
                   ],
                 ),
@@ -440,7 +524,9 @@ class _VideoRecordScreenState extends State<VideoRecordScreen> {
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
                     border: Border.all(color: Colors.white, width: 4),
-                    color: _isRecording ? AppTheme.criticalRed : Colors.transparent,
+                    color: _isRecording
+                        ? AppTheme.criticalRed
+                        : Colors.transparent,
                   ),
                   child: Center(
                     child: Container(
@@ -448,7 +534,9 @@ class _VideoRecordScreenState extends State<VideoRecordScreen> {
                       height: _isRecording ? 30 : 58,
                       decoration: BoxDecoration(
                         color: AppTheme.criticalRed,
-                        borderRadius: BorderRadius.circular(_isRecording ? 6 : 30),
+                        borderRadius: BorderRadius.circular(
+                          _isRecording ? 6 : 30,
+                        ),
                       ),
                     ),
                   ),

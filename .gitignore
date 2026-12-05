@@ -1,8 +1,4 @@
-# ==============================================================================
-# NagarDristhi // AI Road Intelligence Platform — .gitignore
-# ==============================================================================
-
-# --- Python & Virtual Environments ---
+# Python environments and generated files
 venv/
 env/
 .venv/
@@ -10,50 +6,77 @@ ENV/
 __pycache__/
 *.py[cod]
 *$py.class
+*.egg
 *.egg-info/
+.eggs/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+build/
+dist/
+wheels/
+pip-wheel-metadata/
 
-# --- Environment Variables & Secrets ---
+# Environment variables and local secrets
 .env
 .env.*
+!.env.example
+!.env.*.example
 
-# --- Jupyter Notebooks ---
+# Jupyter
 .ipynb_checkpoints/
 
-# --- Datasets & Large Training Artifacts ---
+# Datasets, model outputs, and local test media
 Road-Damage-Pothole-Only-1/
 potholes-detect-1/
 runs/
-results*
+results*/
 test_output/
 mixkit-potholes-in-a-rural-road-25208-hd-ready.mp4
 
-# Base YOLO weights (auto-downloaded by Ultralytics)
-# Note: best.pt (~39 MB) is kept tracked so the trained pothole model works out-of-the-box.
+# Base YOLO weights (best.pt remains tracked for the trained model)
 yolo*.pt
 
-# --- Runtime App Data & Sensitive Credentials ---
-# data/settings.json stores SMTP credentials; complaints/proofs/PDFs are runtime outputs
+# Runtime data, logs, proofs, and credentials
 data/
 proofs_data/
+*.log
 
-# --- Flutter / Mobile Build Artifacts ---
+# Flutter and Android build artifacts
 mobile_app/build/
 mobile_app/.dart_tool/
 mobile_app/.flutter-plugins
 mobile_app/.flutter-plugins-dependencies
 mobile_app/.idea/
 mobile_app/*.iml
+mobile_app/android/.gradle/
+mobile_app/android/local.properties
+**/Flutter/ephemeral/
 
-# --- IDEs & OS ---
+# Node tooling, if used locally
+node_modules/
+.parcel-cache/
+.vite/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# IDE and operating system files
 .vscode/
 .idea/
 *.swp
 *.swo
 .DS_Store
 Thumbs.db
+Desktop.ini
 
-# --- MediaMTX Binary & Auto-Generated Keys ---
+# MediaMTX binary and generated TLS keys
 mediamtx/mediamtx
 mediamtx/auto.key
 mediamtx/auto.crt
