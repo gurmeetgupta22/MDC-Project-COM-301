@@ -1,0 +1,59 @@
+# ==============================================================================
+# NagarDristhi // AI Road Intelligence Platform — .gitignore
+# ==============================================================================
+
+# --- Python & Virtual Environments ---
+venv/
+env/
+.venv/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# --- Environment Variables & Secrets ---
+.env
+.env.*
+
+# --- Jupyter Notebooks ---
+.ipynb_checkpoints/
+
+# --- Datasets & Large Training Artifacts ---
+Road-Damage-Pothole-Only-1/
+potholes-detect-1/
+runs/
+results*
+test_output/
+mixkit-potholes-in-a-rural-road-25208-hd-ready.mp4
+
+# Base YOLO weights (auto-downloaded by Ultralytics)
+# Note: best.pt (~39 MB) is kept tracked so the trained pothole model works out-of-the-box.
+yolo*.pt
+
+# --- Runtime App Data & Sensitive Credentials ---
+# data/settings.json stores SMTP credentials; complaints/proofs/PDFs are runtime outputs
+data/
+proofs_data/
+
+# --- Flutter / Mobile Build Artifacts ---
+mobile_app/build/
+mobile_app/.dart_tool/
+mobile_app/.flutter-plugins
+mobile_app/.flutter-plugins-dependencies
+mobile_app/.idea/
+mobile_app/*.iml
+
+# --- IDEs & OS ---
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# --- MediaMTX Binary & Auto-Generated Keys ---
+mediamtx/mediamtx
+mediamtx/auto.key
+mediamtx/auto.crt

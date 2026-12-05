@@ -1,0 +1,37 @@
+# Core ML / Deep Learning
+ultralytics
+torch
+torchvision
+torchaudio
+
+# Computer Vision
+opencv-python
+Pillow
+
+# Data Science
+numpy
+pandas
+scipy
+matplotlib
+
+# API / Web
+fastapi
+uvicorn
+python-multipart
+pydantic
+
+# Dataset
+roboflow
+requests
+reportlab
+
+# Jupyter / Notebook
+ipython
+ipykernel
+jupyter_client
+jupyter_core
+
+# Utilities
+tqdm
+PyYAML
+python-dotenv
