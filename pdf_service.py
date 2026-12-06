@@ -12,6 +12,7 @@ Generates high-resolution civic complaint reports with:
 import os
 import hashlib
 from datetime import datetime
+from xml.sax.saxutils import escape
 from reportlab.lib.pagesizes import letter
 from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
@@ -133,6 +134,12 @@ def generate_complaint_pdf(complaint: dict, proof_images: list, output_path: str
     priority = complaint.get("priority", "CRITICAL")
     risk_score = complaint.get("risk_score", 0.78)
     pothole_count = complaint.get("pothole_count", 3)
+    is_customer_report = bool(complaint.get("customer_report_id"))
+    complaint_status = (
+        "PENDING OFFICIAL REVIEW"
+        if is_customer_report
+        else "SUPERVISOR AUTHORIZED FOR REPAIR"
+    )
 
     meta_data = [
         [
@@ -148,8 +155,13 @@ def generate_complaint_pdf(complaint: dict, proof_images: list, output_path: str
             Paragraph("<b>Pothole (Structural Road Crater)</b>", meta_val_style)
         ],
         [
-            Paragraph("CAPTURE SENSOR:", meta_label_style),
-            Paragraph(f"Transit Unit {bus_id} (Edge-AI Cam)", meta_val_style),
+            Paragraph("CAPTURE SOURCE:", meta_label_style),
+            Paragraph(
+                "Customer-submitted AI proof"
+                if is_customer_report
+                else f"Transit Unit {bus_id} (Edge-AI Cam)",
+                meta_val_style,
+            ),
             Paragraph("SEVERITY / RISK:", meta_label_style),
             Paragraph(f"<font color='#DC2626'><b>{priority} · Risk Score {risk_score:.2f} ({pothole_count} Potholes)</b></font>", meta_val_style)
         ],
@@ -157,7 +169,7 @@ def generate_complaint_pdf(complaint: dict, proof_images: list, output_path: str
             Paragraph("TIMESTAMP (UTC):", meta_label_style),
             Paragraph(f"{created_at}", meta_val_style),
             Paragraph("STATUS:", meta_label_style),
-            Paragraph("<b>SUPERVISOR AUTHORIZED FOR REPAIR</b>", meta_val_style)
+            Paragraph(f"<b>{complaint_status}</b>", meta_val_style)
         ]
     ]
 
@@ -174,6 +186,47 @@ def generate_complaint_pdf(complaint: dict, proof_images: list, output_path: str
     elements.append(meta_table)
     elements.append(Spacer(1, 10))
 
+    if is_customer_report:
+        elements.append(Paragraph("<b>CUSTOMER REPORT DETAILS</b>", section_heading_style))
+        customer_details = [
+            [
+                Paragraph("REPORT ID", meta_label_style),
+                Paragraph(escape(str(complaint["customer_report_id"])), meta_val_style),
+                Paragraph("REPORTED BY", meta_label_style),
+                Paragraph(escape(str(complaint.get("customer_name", ""))), meta_val_style),
+            ],
+            [
+                Paragraph("ADDRESS", meta_label_style),
+                Paragraph(escape(str(complaint.get("customer_address", ""))), meta_val_style),
+                Paragraph("COMMENTS", meta_label_style),
+                Paragraph(
+                    escape(str(complaint.get("customer_comments", ""))).replace("\n", "<br/>")
+                    or "No additional comments.",
+                    meta_val_style,
+                ),
+            ],
+        ]
+        customer_table = Table(
+            customer_details,
+            colWidths=[1.0 * inch, 2.45 * inch, 0.9 * inch, 2.95 * inch],
+        )
+        customer_table.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
+                    ("BOX", (0, 0), (-1, -1), 1, COLOR_BORDER),
+                    ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#E2E8F0")),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("TOPPADDING", (0, 0), (-1, -1), 5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                ]
+            )
+        )
+        elements.append(customer_table)
+        elements.append(Spacer(1, 10))
+
     # 3. AI Engineering Assessment Notice
     elements.append(Paragraph("<b>DEFECT SYNOPSIS & REMEDIATION MANDATE</b>", section_heading_style))
     summary_text = complaint.get("summary", 
@@ -181,12 +234,22 @@ def generate_complaint_pdf(complaint: dict, proof_images: list, output_path: str
         f"Located on primary public transit route at GPS coordinates {lat:.4f}° N, {lng:.4f}° E. "
         "Immediate structural patch asphalt repair is mandated to prevent axle shear, pedestrian hazard, and vehicular damage."
     )
-    elements.append(Paragraph(summary_text, body_style))
+    elements.append(Paragraph(escape(str(summary_text)).replace("\n", "<br/>"), body_style))
     elements.append(Spacer(1, 10))
 
     # 4. Verified Proof Evidence Collection (At least 4 Proof Frames)
-    elements.append(Paragraph("<b>VERIFIED AI EVIDENCE TELEMETRY (4-FRAME PROOF COLLECTION)</b>", section_heading_style))
-    elements.append(Paragraph("<font size='8' color='#64748B'>The NagarDristhi neural vision model captured and verified multiple keyframes illustrating defect position, scale, and roadway perimeter context:</font>", body_style))
+    evidence_heading = (
+        "CUSTOMER-SUBMITTED PROOF IMAGES"
+        if is_customer_report
+        else "VERIFIED AI EVIDENCE TELEMETRY (4-FRAME PROOF COLLECTION)"
+    )
+    evidence_description = (
+        "Selected proof images were generated on the submitter's device and reviewed by a supervisor."
+        if is_customer_report
+        else "The NagarDristhi neural vision model captured and verified multiple keyframes illustrating defect position, scale, and roadway perimeter context:"
+    )
+    elements.append(Paragraph(f"<b>{evidence_heading}</b>", section_heading_style))
+    elements.append(Paragraph(f"<font size='8' color='#64748B'>{escape(evidence_description)}</font>", body_style))
     elements.append(Spacer(1, 6))
 
     # Prepare images grid (2x2)

@@ -1,6 +1,6 @@
 # NagarDristhi — AI Road Intelligence & Pothole Detection Platform
 
-An end-to-end **Edge-AI Road Hazard Detection, Live Telemetry, & Civic Dispatch Platform** powered by **YOLOv11**, **FastAPI**, **WebSockets (30 FPS)**, and a **Flutter Mobile Dashcam App**.
+An end-to-end **Edge-AI Road Hazard Detection, Live Telemetry, & Civic Dispatch Platform** powered by **YOLOv11**, **FastAPI**, **MediaMTX WebRTC**, and a **Flutter Mobile Dashcam App**.
 
 ---
 
@@ -15,16 +15,18 @@ An end-to-end **Edge-AI Road Hazard Detection, Live Telemetry, & Civic Dispatch 
 ## ✨ Key Capabilities
 
 1. **Low-Latency Mobile Live Streaming (`mobile_app/`)**
-   - Streams medium-resolution camera frames (`YUV420` → `JPEG` in a background isolate) over WebSockets (`/ws/stream/ingest/{bus_id}`) with live GPS geotagging (`lat`, `lng`, `speed`).
-   - Supports both **4G/5G Mobile Networks** (via public HTTPS/WSS tunnel in `start_public_hub.sh`) and **Local Wi-Fi** without needing the same network.
-   - Continuous streaming mode with zero local video storage overhead.
+   - Publishes rear-camera H.264 over WebRTC WHIP to MediaMTX and sends GPS telemetry to the backend.
+   - MediaMTX relays the same encoded stream to the dashboard over WHEP and exposes RTSP to the YOLO worker.
+   - Supports **4G/5G** through the public signaling tunnel and **Local Wi-Fi** without per-frame JPEG conversion or upload.
 
-2. **Decoupled YOLOv11 Edge Inference (`app.py`)**
-   - Forwards camera JPEGs unchanged to viewers while a background worker analyzes sampled frames from the latest image (`best.pt`); video-relay FPS and actual model-inference FPS are reported separately.
-   - Automatically captures **4-frame geotagged proof sets** whenever potholes with confidence `>= 0.50` are detected and files a complaint into the Supervision queue.
+2. **On-Device Customer Reports (`mobile_app/`)**
+   - Sends selected road images and videos to the FastAPI server for analysis with the shared Python YOLO medium inference code; videos are sampled at evenly spaced timestamps, up to 40 frames.
+   - Shows up to four annotated JPEG proofs and asks for the customer's details, capture location, and explicit consent. The original image/video is never uploaded.
+   - Sends only the approved report metadata and proof JPEGs to the dashboard. Reports require supervisor validation before a complaint and PDF can be filed.
 
 3. **Operations Web Dashboard (`index.html`, `scripts/`, `styles/`)**
-   - **Monitoring**: Live 5-bus camera grid with clickable wide-screen Real-Time AI Inspector modal, live FPS, bounding-box telemetry, and geotagged video/image upload.
+   - **Monitoring**: Live 5-bus camera grid with clickable wide-screen Real-Time AI Inspector modal, live FPS, and bounding-box telemetry.
+   - **Customer Reports**: Review Python YOLO medium evidence, inspect the pinned location, validate or reject reports, and create formal complaints/PDFs only after validation.
    - **Supervision & Dispatch**: Human-in-the-loop review queue with 4-proof inspection, digitally signed **PDF Notice** generation (`pdf_service.py`), and **SMTP Email Dispatch** (`email_service.py`) to civic authorities.
 
 ---
@@ -34,7 +36,7 @@ An end-to-end **Edge-AI Road Hazard Detection, Live Telemetry, & Civic Dispatch 
 - **AI / Computer Vision**: Ultralytics YOLOv11 (`best.pt`), PyTorch, OpenCV, Pillow
 - **Backend**: FastAPI, Uvicorn, WebSockets, ReportLab (PDF), SMTP
 - **Frontend**: Vanilla JS SPA (`scripts/`, `styles/`), Lucide Icons
-- **Mobile App**: Flutter (`flutter_webrtc`, `geolocator`, `image_picker`, `http`)
+- **Mobile App**: Flutter (`flutter_webrtc`, `image_picker`, `geolocator`, `http`)
 - **Streaming Gateway**: MediaMTX WHIP/WHEP over WebRTC with an RTSP source for YOLO
 
 ---
@@ -72,7 +74,12 @@ cd mobile_app
 flutter pub get
 flutter build apk --release
 ```
-Install `mobile_app/build/app/outputs/flutter-apk/app-release.apk` on your Android phone, open **Settings**, paste your server URL (e.g., `https://<your-tunnel>.lhr.life` or `http://<PC-IP>:8000`), select a Bus node, and start streaming. The phone publishes H.264 video; MediaMTX relays it to the dashboard and YOLO reads the same stream through RTSP.
+Install `mobile_app/build/app/outputs/flutter-apk/app-release.apk` on your Android phone, open **Settings**, paste your server URL (e.g., `https://<your-tunnel>.lhr.life` or `http://<PC-IP>:8000`), select a Bus node, and start streaming. The phone publishes H.264 video; MediaMTX relays it to the dashboard and YOLO reads the same stream through RTSP. The app also includes its 19.8 MB local model for customer image/video analysis.
+
+Build the Android app bundle for Play Store distribution with:
+```bash
+flutter build appbundle --release
+```
 
 ---
 

@@ -17,15 +17,15 @@ Turns your mobile phone into an edge transit sensor node for pothole detection, 
    - MediaMTX relays the same video to the dashboard over WHEP and exposes it to YOLO over RTSP.
    - Continuous GPS telemetry heartbeat sent to the FastAPI backend.
 
-3. **Live Camera Stream & AI Inference**:
-   - Start a live stream to request 30 FPS camera capture and publish hardware-encoded H.264 video with GPS telemetry.
-   - Upload a saved road video directly to the NagarDristhi Edge-AI server (`POST /api/upload_stream_video`).
-   - YOLO model automatically analyzes uploaded videos and captures proof images for detected potholes.
-   - Automatically files an official civic complaint for potholes with **risk score > 0.50**.
+3. **Customer Reports**:
+   - Upload a selected image or video to the FastAPI server, where the same cached Python YOLO medium model used by the PC environment analyzes the image or up to 40 evenly spaced video frames.
+   - Review up to four annotated proof JPEGs, then enter your name, comments, and the media's capture location.
+   - The app previews up to four annotated proof JPEGs. With explicit consent, report details and proofs are submitted for supervisor review; the original media is analyzed in memory/staging and discarded after analysis.
+   - The dashboard's **Customer Reports** section lets a supervisor validate or reject the evidence. A formal complaint and PDF are created only after validation.
 
 4. **Complaint & Proof Dossier**:
    - Inspect all captured complaints with risk scores and verified digital signature (`NagarDrishti`).
-   - Ready for human supervisor allowance in the web dashboard.
+   - Live-stream evidence continues through the existing dashboard supervision flow.
 
 ---
 
@@ -51,3 +51,10 @@ flutter run -d linux
 
 ### 3. Server Configuration
 In the mobile app's **Settings (⚙)** screen, set **Server URL** to FastAPI (a tunnel URL works for signaling). On the server, set `MEDIAMTX_PUBLIC_HOST` to its public IP/DNS name and forward inbound UDP and TCP port `8189` to the server. `start_public_hub.sh` starts the bundled MediaMTX and FastAPI services; MediaMTX's RTSP port `8554` remains local for the YOLO worker.
+
+### 4. Build Android Release Files
+```bash
+cd mobile_app
+flutter build apk --release
+flutter build appbundle --release
+```

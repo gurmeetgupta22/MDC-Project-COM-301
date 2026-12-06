@@ -11,7 +11,7 @@ void main() {
     await tester.pumpWidget(const NagarDristhiMobileApp());
     expect(find.text('NAGARDRISTHI'), findsOneWidget);
     expect(find.text('START LIVE STREAM'), findsOneWidget);
-    expect(find.text('UPLOAD A VIDEO'), findsOneWidget);
+    expect(find.text('UPLOAD A VIDEO OR IMAGE'), findsOneWidget);
     expect(find.text('RECORD VIDEO WITH GEOTAG & SEND TO MODEL'), findsNothing);
     LocationService().stopTracking();
     await tester.pumpAndSettle();

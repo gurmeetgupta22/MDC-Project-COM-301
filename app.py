@@ -21,16 +21,17 @@ import shutil
 import hashlib
 import re
 import threading
-from datetime import datetime
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request, UploadFile, File, Form, Query, HTTPException, BackgroundTasks
 from fastapi.responses import StreamingResponse, JSONResponse, FileResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, ValidationError
 from PIL import Image
 import cv2
 import requests
@@ -132,6 +133,33 @@ ACTIVE_STREAMS: Dict[str, Dict[str, Any]] = {}
 # Persistent store files
 COMPLAINTS_FILE = DATA_DIR / "complaints.json"
 PROOFS_FILE = DATA_DIR / "proofs.json"
+CUSTOMER_VIDEO_JOBS_FILE = DATA_DIR / "customer_video_jobs.json"
+CUSTOMER_REPORTS_FILE = DATA_DIR / "customer_reports.json"
+
+
+class CustomerReportProofData(BaseModel):
+    frame_second: float = Field(ge=0)
+    confidence: float = Field(ge=0, le=1)
+
+
+class CustomerReportSubmissionData(BaseModel):
+    customer_name: str = Field(min_length=1, max_length=120)
+    address: str = Field(min_length=1, max_length=500)
+    comments: str = Field(default="", max_length=3000)
+    lat: float = Field(ge=-90, le=90)
+    lng: float = Field(ge=-180, le=180)
+    captured_at: Optional[str] = None
+    frames_analyzed: int = Field(ge=1, le=40)
+    detection_count: int = Field(ge=1)
+    max_confidence: float = Field(ge=0, le=1)
+    model_version: str = Field(default="YOLO11m-PC-Python", max_length=80)
+    proofs: List[CustomerReportProofData] = Field(min_length=1, max_length=4)
+    consent: bool
+
+
+class CustomerReportReviewRequest(BaseModel):
+    action: Literal["valid", "rejected"]
+    supervisor_id: str = Field(default="SUPERVISOR-JK-01", max_length=120)
 
 def load_json_store(filepath: Path, default_data: Any) -> Any:
     if filepath.exists():
@@ -152,6 +180,19 @@ def save_json_store(filepath: Path, data: Any):
 # Load or init
 SAVED_COMPLAINTS: List[Dict[str, Any]] = load_json_store(COMPLAINTS_FILE, [])
 SAVED_PROOFS: List[Dict[str, Any]] = load_json_store(PROOFS_FILE, [])
+CUSTOMER_VIDEO_JOBS: List[Dict[str, Any]] = load_json_store(
+    CUSTOMER_VIDEO_JOBS_FILE, []
+)
+CUSTOMER_REPORTS: List[Dict[str, Any]] = load_json_store(CUSTOMER_REPORTS_FILE, [])
+CUSTOMER_VIDEO_JOBS_LOCK = threading.Lock()
+CUSTOMER_VIDEO_PROCESSING_LOCK = threading.Lock()
+CUSTOMER_REPORTS_LOCK = threading.Lock()
+for _job in CUSTOMER_VIDEO_JOBS:
+    if _job.get("status") in {"queued", "processing"}:
+        _job["status"] = "failed"
+        _job["message"] = "Server restarted before this video analysis completed."
+        _job["completed_at"] = datetime.now(timezone.utc).isoformat()
+save_json_store(CUSTOMER_VIDEO_JOBS_FILE, CUSTOMER_VIDEO_JOBS)
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # 1. HEALTH & CORE STATUS
@@ -826,37 +867,23 @@ def upload_stream_video(
         frames_with_potholes = [f for f in detections_by_frame if len(f["potholes"]) > 0]
         frames_with_potholes.sort(key=lambda x: (len(x["potholes"]), x["max_conf"]), reverse=True)
 
-        complaint_uid = f"CMP-{datetime.utcnow().strftime('%Y%m%d')}-{int(time.time()) % 10000:04d}"
         proof_records = []
         proof_file_paths = []
+        complaint_record = None
+        complaint_uid = None
 
-        candidate_frames = []
-        if len(frames_with_potholes) >= 4:
-            step = len(frames_with_potholes) // 4
-            candidate_frames = [frames_with_potholes[i * step] for i in range(4)]
-        elif len(frames_with_potholes) > 0:
-            candidate_frames = list(frames_with_potholes)
-            while len(candidate_frames) < 4:
-                candidate_frames.append(frames_with_potholes[0])
+        if frames_with_potholes:
+            complaint_uid = (
+                f"CMP-{datetime.now(timezone.utc).strftime('%Y%m%d')}-"
+                f"{int(time.time() * 1000) % 100000:05d}"
+            )
+            candidate_frames = frames_with_potholes[:4]
         else:
-            fallback = detections_by_frame[:4] if len(detections_by_frame) >= 4 else detections_by_frame * 4
-            candidate_frames = fallback[:4]
+            candidate_frames = []
 
-        for i in range(4):
-            c_frame_data = candidate_frames[i]
+        for i, c_frame_data in enumerate(candidate_frames):
             base_annotated = c_frame_data["annotated_frame"].copy()
             h, w = base_annotated.shape[:2]
-
-            if i >= len(frames_with_potholes) and len(c_frame_data["potholes"]) > 0:
-                p_box = c_frame_data["potholes"][min(i - 1, len(c_frame_data["potholes"]) - 1)]["bbox"]
-                x1, y1, x2, y2 = [int(v) for v in p_box]
-                pad_x = int((x2 - x1) * 0.4)
-                pad_y = int((y2 - y1) * 0.4)
-                cx1, cy1 = max(0, x1 - pad_x), max(0, y1 - pad_y)
-                cx2, cy2 = min(w, x2 + pad_x), min(h, y2 + pad_y)
-                crop = base_annotated[cy1:cy2, cx1:cx2]
-                if crop.size > 0:
-                    base_annotated = cv2.resize(crop, (w, h), interpolation=cv2.INTER_CUBIC)
 
             hud_bg_color = (15, 23, 42)
             cv2.rectangle(base_annotated, (0, 0), (w, 42), hud_bg_color, -1)
@@ -871,7 +898,7 @@ def upload_stream_video(
                 f"NAGARDRISTHI AI VERIFIED PROOF #{i+1} | {bus_id}",
                 (14, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA
             )
-            max_c = c_frame_data["max_conf"] if c_frame_data["max_conf"] > 0 else 0.78
+            max_c = c_frame_data["max_conf"]
             cv2.putText(
                 base_annotated,
                 f"RISK SCORE: {max_c:.2f} (POTHOLE HAZARD)",
@@ -914,62 +941,71 @@ def upload_stream_video(
             proof_records.append(proof_record)
             SAVED_PROOFS.insert(0, proof_record)
 
-        total_potholes = sum(len(f["potholes"]) for f in frames_with_potholes) or 3
-        max_risk = max([f["max_conf"] for f in frames_with_potholes], default=0.78)
-
+        total_potholes = sum(len(f["potholes"]) for f in frames_with_potholes)
+        max_risk = max((f["max_conf"] for f in frames_with_potholes), default=0.0)
         individual_scores = [round(p["confidence"], 2) for f in frames_with_potholes for p in f["potholes"]][:3]
-        if not individual_scores or len(individual_scores) < 3:
-            individual_scores = [0.81, 0.67, 0.65]
-            max_risk = 0.81
+        if complaint_uid:
+            complaint_record = {
+                "id": complaint_uid,
+                "busId": bus_id,
+                "category": "pothole",
+                "createdAt": ts_str,
+                "gpsLat": lat,
+                "gpsLng": lng,
+                "speed": speed,
+                "location_name": loc_name,
+                "department": "Public Works Department (PWD J&K)",
+                "priority": "CRITICAL",
+                "risk_score": max_risk,
+                "individual_scores": individual_scores,
+                "pothole_count": total_potholes,
+                "summary": (
+                    f"NagarDristhi Edge-AI detected {total_potholes} pothole cavities "
+                    f"with confidence scores ({', '.join(str(s) for s in individual_scores)}). "
+                    f"Recorded on {bus_id} along {loc_name} "
+                    f"(GPS {lat:.4f}°N, {lng:.4f}°E). "
+                    f"Attached {len(proof_records)} distinct AI proof frame(s). "
+                    "Awaiting supervisor authorization to dispatch."
+                ),
+                "linkedEvents": [p["id"] for p in proof_records],
+                "proof_images": [p["mediaUrl"] for p in proof_records],
+                "status": "pending_review",
+                "reviewedBy": None,
+                "reviewedAt": None,
+                "pdf_url": f"/api/complaints/{complaint_uid}/pdf"
+            }
+            SAVED_COMPLAINTS.insert(0, complaint_record)
+            save_json_store(COMPLAINTS_FILE, SAVED_COMPLAINTS)
 
-        complaint_record = {
-            "id": complaint_uid,
-            "busId": bus_id,
-            "category": "pothole",
-            "createdAt": ts_str,
-            "gpsLat": lat,
-            "gpsLng": lng,
-            "speed": speed,
-            "location_name": loc_name,
-            "department": "Public Works Department (PWD J&K)",
-            "priority": "CRITICAL",
-            "risk_score": max_risk,
-            "individual_scores": individual_scores,
-            "pothole_count": max(len(individual_scores), total_potholes),
-            "summary": (
-                f"NagarDristhi Edge-AI detected {max(len(individual_scores), total_potholes)} pothole cavities "
-                f"with acute risk scores ({', '.join(str(s) for s in individual_scores)}) exceeding 0.50 threshold. "
-                f"Recorded by mobile camera unit on {bus_id} along {loc_name} (GPS {lat:.4f}°N, {lng:.4f}°E). "
-                "Attached 4-frame proof collection verified by AI model. Awaiting supervisor authorization to dispatch."
-            ),
-            "linkedEvents": [p["id"] for p in proof_records],
-            "proof_images": [p["mediaUrl"] for p in proof_records],
-            "status": "pending_review",
-            "reviewedBy": None,
-            "reviewedAt": None,
-            "pdf_url": f"/api/complaints/{complaint_uid}/pdf"
-        }
+            pdf_path = PDFS_DIR / f"{complaint_uid}_Official_Notice.pdf"
+            try:
+                generate_complaint_pdf(
+                    complaint_record,
+                    proof_file_paths,
+                    str(pdf_path),
+                )
+            except Exception as pe:
+                print(f"Warning: PDF pre-generation error: {pe}")
 
-        SAVED_COMPLAINTS.insert(0, complaint_record)
-        save_json_store(COMPLAINTS_FILE, SAVED_COMPLAINTS)
-        save_json_store(PROOFS_FILE, SAVED_PROOFS)
+        if proof_records:
+            save_json_store(PROOFS_FILE, SAVED_PROOFS)
 
-        pdf_path = PDFS_DIR / f"{complaint_uid}_Official_Notice.pdf"
-        try:
-            generate_complaint_pdf(complaint_record, proof_file_paths, str(pdf_path))
-        except Exception as pe:
-            print(f"Warning: PDF pre-generation error: {pe}")
-
+        message = (
+            f"Detected {total_potholes} pothole(s) in {len(frames_with_potholes)} "
+            f"sampled frame(s)."
+            if frames_with_potholes
+            else f"No potholes detected in {len(detections_by_frame)} sampled frame(s)."
+        )
         print(
-            f"[Video Upload] Completed {bus_id}: {len(proof_records)} proofs, "
-            f"complaint {complaint_uid}."
+            f"[Video Upload] Completed {bus_id}: {len(detections_by_frame)} frames, "
+            f"{total_potholes} potholes, {len(proof_records)} proofs."
         )
         return JSONResponse({
             "status": "success",
-            "message": f"Successfully processed video, captured {len(proof_records)} proof images, and filed complaint {complaint_uid}.",
+            "message": message,
             "complaint": complaint_record,
             "proofs": proof_records,
-            "pdf_url": complaint_record["pdf_url"],
+            "pdf_url": complaint_record["pdf_url"] if complaint_record else None,
             "telemetry": {
                 "duration_seconds": duration_sec,
                 "total_frames": total_frames,
@@ -977,6 +1013,15 @@ def upload_stream_video(
                 "pothole_frames_count": len(frames_with_potholes),
                 "total_potholes_found": total_potholes,
                 "max_risk_score": max_risk,
+                "detections_by_frame": [
+                    {
+                        "frame": detection["frame_idx"],
+                        "second": detection["second"],
+                        "potholes": detection["potholes"],
+                    }
+                    for detection in detections_by_frame
+                    if detection["potholes"]
+                ],
                 "gps": {"lat": lat, "lng": lng, "speed": speed, "location": loc_name}
             }
         })
@@ -984,6 +1029,453 @@ def upload_stream_video(
     finally:
         if os.path.exists(tmp_video_path):
             os.remove(tmp_video_path)
+
+def _update_customer_video_job(job_id: str, **updates):
+    with CUSTOMER_VIDEO_JOBS_LOCK:
+        job = next(
+            (item for item in CUSTOMER_VIDEO_JOBS if item.get("id") == job_id),
+            None,
+        )
+        if job is None:
+            return None
+        job.update(updates)
+        save_json_store(CUSTOMER_VIDEO_JOBS_FILE, CUSTOMER_VIDEO_JOBS)
+        return dict(job)
+
+def _process_customer_video_job(
+    job_id: str,
+    staged_path: str,
+    filename: str,
+    bus_id: str,
+    lat: float,
+    lng: float,
+    speed: float,
+    heading: float,
+    timestamp: Optional[str],
+):
+    CUSTOMER_VIDEO_PROCESSING_LOCK.acquire()
+    try:
+        _update_customer_video_job(
+            job_id,
+            status="processing",
+            message="AI is analyzing sampled video frames.",
+        )
+        with open(staged_path, "rb") as staged_video:
+            uploaded_file = UploadFile(file=staged_video, filename=filename)
+            response = upload_stream_video(
+                file=uploaded_file,
+                bus_id=bus_id,
+                lat=lat,
+                lng=lng,
+                speed=speed,
+                heading=heading,
+                timestamp=timestamp,
+            )
+        if response.status_code < 200 or response.status_code >= 300:
+            body = json.loads(response.body.decode("utf-8"))
+            raise RuntimeError(
+                body.get("detail", body.get("error", "Video analysis failed."))
+            )
+
+        processed = json.loads(response.body.decode("utf-8"))
+        proof_fields = (
+            "id",
+            "complaint_id",
+            "busId",
+            "timestamp",
+            "gpsLat",
+            "gpsLng",
+            "speed",
+            "confidence",
+            "frame_second",
+            "mediaType",
+            "mediaUrl",
+            "status",
+            "notes",
+        )
+        result = {
+            "status": processed.get("status", "success"),
+            "message": processed.get("message", "Video analysis completed."),
+            "complaint": processed.get("complaint"),
+            "proofs": [
+                {key: proof[key] for key in proof_fields if key in proof}
+                for proof in processed.get("proofs", [])
+            ],
+            "pdf_url": processed.get("pdf_url"),
+            "telemetry": processed.get("telemetry", {}),
+        }
+        _update_customer_video_job(
+            job_id,
+            status="completed",
+            message="Video analysis completed.",
+            result=result,
+            completed_at=datetime.now(timezone.utc).isoformat(),
+        )
+    except Exception as error:
+        detail = error.detail if isinstance(error, HTTPException) else str(error)
+        print(f"[Customer Videos] Job {job_id} failed: {detail}")
+        _update_customer_video_job(
+            job_id,
+            status="failed",
+            message=str(detail),
+            completed_at=datetime.now(timezone.utc).isoformat(),
+        )
+    finally:
+        try:
+            if os.path.exists(staged_path):
+                os.remove(staged_path)
+        finally:
+            CUSTOMER_VIDEO_PROCESSING_LOCK.release()
+
+@app.post("/api/customer-videos/upload", status_code=202)
+async def queue_customer_video_upload(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    bus_id: str = Form("Bus 1"),
+    lat: float = Form(34.0837),
+    lng: float = Form(74.7973),
+    speed: float = Form(36.0),
+    heading: float = Form(110.0),
+    timestamp: Optional[str] = Form(None),
+):
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Choose a video file to upload.")
+
+    suffix = Path(file.filename).suffix.lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,10}", suffix):
+        suffix = ".mp4"
+    with tempfile.NamedTemporaryFile(
+        delete=False,
+        suffix=suffix,
+        dir=str(DATA_DIR),
+        prefix="customer-video-",
+    ) as staged_video:
+        shutil.copyfileobj(file.file, staged_video)
+        staged_path = staged_video.name
+
+    file_size = os.path.getsize(staged_path)
+    if file_size == 0:
+        os.remove(staged_path)
+        raise HTTPException(status_code=400, detail="The selected video file is empty.")
+
+    job_id = str(uuid.uuid4())
+    job = {
+        "id": job_id,
+        "status": "queued",
+        "message": "Video uploaded; waiting for AI analysis.",
+        "filename": Path(file.filename).name,
+        "file_size": file_size,
+        "bus_id": bus_id,
+        "lat": lat,
+        "lng": lng,
+        "speed": speed,
+        "heading": heading,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "completed_at": None,
+        "result": None,
+    }
+    with CUSTOMER_VIDEO_JOBS_LOCK:
+        CUSTOMER_VIDEO_JOBS.insert(0, job)
+        del CUSTOMER_VIDEO_JOBS[100:]
+        save_json_store(CUSTOMER_VIDEO_JOBS_FILE, CUSTOMER_VIDEO_JOBS)
+
+    background_tasks.add_task(
+        _process_customer_video_job,
+        job_id,
+        staged_path,
+        job["filename"],
+        bus_id,
+        lat,
+        lng,
+        speed,
+        heading,
+        timestamp,
+    )
+    return {"job_id": job_id, "status": "queued"}
+
+@app.get("/api/customer-videos")
+async def list_customer_video_jobs():
+    with CUSTOMER_VIDEO_JOBS_LOCK:
+        return {"videos": [dict(job) for job in CUSTOMER_VIDEO_JOBS]}
+
+@app.get("/api/customer-videos/jobs/{job_id}")
+async def get_customer_video_job(job_id: str):
+    with CUSTOMER_VIDEO_JOBS_LOCK:
+        job = next(
+            (item for item in CUSTOMER_VIDEO_JOBS if item.get("id") == job_id),
+            None,
+        )
+        if job is None:
+            raise HTTPException(status_code=404, detail="Customer video job not found.")
+        return dict(job)
+
+
+@app.post("/api/customer-reports", status_code=201)
+async def submit_customer_report(
+    report_json: str = Form(...),
+    proof_files: List[UploadFile] = File(...),
+):
+    try:
+        payload = CustomerReportSubmissionData.model_validate_json(report_json)
+    except ValidationError as error:
+        raise HTTPException(status_code=422, detail=error.errors()) from error
+
+    if not payload.consent:
+        raise HTTPException(status_code=400, detail="Consent is required to submit a report.")
+    if not payload.customer_name.strip() or not payload.address.strip():
+        raise HTTPException(status_code=422, detail="Name and address cannot be blank.")
+    if len(proof_files) != len(payload.proofs):
+        raise HTTPException(status_code=422, detail="Each proof image needs matching frame details.")
+    if len(proof_files) > 4:
+        raise HTTPException(status_code=422, detail="A report can include at most four proof images.")
+
+    import numpy as np
+
+    proof_contents = []
+    for proof_file in proof_files:
+        contents = await proof_file.read()
+        if not contents or len(contents) > 5 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="Proof images must be non-empty and under 5 MB.")
+        image = cv2.imdecode(np.frombuffer(contents, np.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            raise HTTPException(status_code=400, detail="A proof file is not a valid JPEG image.")
+        proof_contents.append(contents)
+
+    report_id = f"CR-{datetime.now(timezone.utc):%Y%m%d}-{uuid.uuid4().hex[:8].upper()}"
+    created_at = datetime.now(timezone.utc).isoformat()
+    proof_records = []
+    final_paths = []
+    temporary_paths = []
+    try:
+        for index, (contents, proof_data) in enumerate(
+            zip(proof_contents, payload.proofs, strict=True), start=1
+        ):
+            filename = f"customer_report_{report_id}_{index}.jpg"
+            final_path = PROOFS_DIR / filename
+            with tempfile.NamedTemporaryFile(
+                delete=False,
+                dir=str(PROOFS_DIR),
+                prefix=".customer-report-",
+                suffix=".tmp",
+            ) as staged_proof:
+                staged_proof.write(contents)
+                temporary_paths.append(Path(staged_proof.name))
+            os.replace(temporary_paths[-1], final_path)
+            final_paths.append(final_path)
+            proof_records.append(
+                {
+                    "id": f"EVT-{report_id}-{index}",
+                    "mediaUrl": f"/proofs_data/{filename}",
+                    "mediaType": "image",
+                    "frame_second": proof_data.frame_second,
+                    "confidence": proof_data.confidence,
+                }
+            )
+    except OSError as error:
+        for path in temporary_paths + final_paths:
+            path.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail="Could not store the report proof images.") from error
+
+    report = {
+        "id": report_id,
+        "status": "pending_review",
+        "customer_name": payload.customer_name.strip(),
+        "address": payload.address.strip(),
+        "comments": payload.comments.strip(),
+        "lat": payload.lat,
+        "lng": payload.lng,
+        "captured_at": payload.captured_at,
+        "created_at": created_at,
+        "frames_analyzed": payload.frames_analyzed,
+        "detection_count": payload.detection_count,
+        "max_confidence": payload.max_confidence,
+        "model_version": payload.model_version,
+        "consent_given": True,
+        "consent_at": created_at,
+        "proofs": proof_records,
+        "reviewed_by": None,
+        "reviewed_at": None,
+        "complaint_id": None,
+        "complaint_pdf_url": None,
+    }
+    with CUSTOMER_REPORTS_LOCK:
+        CUSTOMER_REPORTS.insert(0, report)
+        del CUSTOMER_REPORTS[500:]
+        save_json_store(CUSTOMER_REPORTS_FILE, CUSTOMER_REPORTS)
+    return {"report": dict(report)}
+
+
+@app.post("/api/customer-reports/analyze")
+async def analyze_customer_media(file: UploadFile = File(...)):
+    """Analyze customer media with the same cached Python YOLO medium model used on PC."""
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Choose an image or video to analyze.")
+    suffix = Path(file.filename).suffix.lower()
+    if suffix not in {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".mp4", ".m4v", ".mov", ".avi", ".mkv", ".webm", ".3gp"}:
+        raise HTTPException(status_code=415, detail="Unsupported image or video format.")
+    contents = await file.read()
+    if not contents or len(contents) > 200 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Media must be non-empty and under 200 MB.")
+
+    import numpy as np
+    from medium_inference import medium_detect
+
+    frames = []
+    staged_image_path = None
+    if suffix in {".jpg", ".jpeg", ".png", ".webp", ".bmp"}:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix, dir=str(DATA_DIR)) as staged:
+            staged.write(contents)
+            staged_image_path = staged.name
+        # Pass the original file path to Ultralytics, matching test_pothole.py and
+        # preserving EXIF orientation the phone may have attached to the image.
+        frames = [(0.0, staged_image_path)]
+    else:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix, dir=str(DATA_DIR)) as staged:
+            staged.write(contents)
+            video_path = staged.name
+        capture = cv2.VideoCapture(video_path)
+        try:
+            if not capture.isOpened():
+                raise HTTPException(status_code=400, detail="Could not read the selected video.")
+            fps = capture.get(cv2.CAP_PROP_FPS) or 1.0
+            frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            if frame_count < 1:
+                raise HTTPException(status_code=400, detail="The video contains no readable frames.")
+            count = min(40, frame_count)
+            for index in range(count):
+                frame_index = round(index * (frame_count - 1) / max(1, count - 1))
+                capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
+                ok, frame = capture.read()
+                if ok:
+                    frames.append((frame_index / fps, Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))))
+        finally:
+            capture.release()
+            os.remove(video_path)
+
+    proofs = []
+    detection_count = 0
+    max_confidence = 0.0
+    try:
+        for second, frame in frames:
+            annotated, detections = medium_detect(frame, conf=0.25)
+            detection_count += len(detections)
+            confidence = max((item["confidence"] for item in detections), default=0.0)
+            max_confidence = max(max_confidence, confidence)
+            if detections:
+                out = io.BytesIO()
+                annotated.save(out, format="JPEG", quality=85)
+                proofs.append({"frame_second": second, "confidence": confidence,
+                               "image_base64": base64.b64encode(out.getvalue()).decode("ascii")})
+    finally:
+        if staged_image_path:
+            os.remove(staged_image_path)
+    proofs.sort(key=lambda item: item["confidence"], reverse=True)
+    proofs = sorted(proofs[:4], key=lambda item: item["frame_second"])
+    from medium_inference import find_best_weights
+    return {"frames_analyzed": len(frames), "detection_count": detection_count,
+            "max_confidence": max_confidence, "model_version": "YOLO11m-PC-Python",
+            "weights": Path(find_best_weights()).name, "confidence_threshold": 0.25,
+            "proofs": proofs}
+
+
+@app.get("/api/customer-reports")
+async def list_customer_reports():
+    with CUSTOMER_REPORTS_LOCK:
+        return {"reports": [dict(report) for report in CUSTOMER_REPORTS]}
+
+
+@app.post("/api/customer-reports/{report_id}/review")
+async def review_customer_report(report_id: str, payload: CustomerReportReviewRequest):
+    with CUSTOMER_REPORTS_LOCK:
+        report = next(
+            (item for item in CUSTOMER_REPORTS if item.get("id") == report_id),
+            None,
+        )
+        if report is None:
+            raise HTTPException(status_code=404, detail="Customer report not found.")
+        if report.get("status") != "pending_review":
+            raise HTTPException(status_code=409, detail="This report has already been reviewed.")
+
+        report["status"] = "validated" if payload.action == "valid" else "rejected"
+        report["reviewed_by"] = payload.supervisor_id.strip() or "SUPERVISOR-JK-01"
+        report["reviewed_at"] = datetime.now(timezone.utc).isoformat()
+        save_json_store(CUSTOMER_REPORTS_FILE, CUSTOMER_REPORTS)
+        return {"report": dict(report)}
+
+
+@app.post("/api/customer-reports/{report_id}/file-complaint")
+async def file_customer_report_complaint(report_id: str):
+    with CUSTOMER_REPORTS_LOCK:
+        report = next(
+            (item for item in CUSTOMER_REPORTS if item.get("id") == report_id),
+            None,
+        )
+        if report is None:
+            raise HTTPException(status_code=404, detail="Customer report not found.")
+        if report.get("complaint_id"):
+            complaint = next(
+                (item for item in SAVED_COMPLAINTS if item.get("id") == report["complaint_id"]),
+                None,
+            )
+            if complaint is None:
+                raise HTTPException(status_code=500, detail="The linked complaint record is missing.")
+            return {"report": dict(report), "complaint": complaint}
+        if report.get("status") != "validated":
+            raise HTTPException(
+                status_code=409,
+                detail="A supervisor must mark this report valid before filing a complaint.",
+            )
+
+        complaint_id = (
+            f"CMP-{datetime.now(timezone.utc):%Y%m%d}-{uuid.uuid4().hex[:6].upper()}"
+        )
+        scores = [proof["confidence"] for proof in report["proofs"]]
+        risk_score = max(scores, default=report["max_confidence"])
+        complaint = {
+            "id": complaint_id,
+            "busId": "Customer Report",
+            "category": "pothole",
+            "createdAt": report["created_at"],
+            "gpsLat": report["lat"],
+            "gpsLng": report["lng"],
+            "location_name": report["address"],
+            "customer_name": report["customer_name"],
+            "customer_address": report["address"],
+            "customer_comments": report["comments"],
+            "customer_report_id": report_id,
+            "department": "Public Works Department (PWD J&K)",
+            "priority": "CRITICAL" if risk_score >= 0.75 else "HIGH",
+            "risk_score": risk_score,
+            "individual_scores": scores,
+            "pothole_count": report["detection_count"],
+            "summary": (
+                f"Customer report {report_id} was marked valid by "
+                f"{report['reviewed_by']}. The PC YOLO medium model reported "
+                f"{report['detection_count']} pothole detection(s) across "
+                f"{report['frames_analyzed']} analyzed frame(s)."
+            ),
+            "linkedEvents": [proof["id"] for proof in report["proofs"]],
+            "proof_images": [proof["mediaUrl"] for proof in report["proofs"]],
+            "status": "pending_review",
+            "reviewedBy": report["reviewed_by"],
+            "reviewedAt": report["reviewed_at"],
+            "pdf_url": f"/api/complaints/{complaint_id}/pdf",
+        }
+        proof_paths = [
+            str(PROOFS_DIR / Path(proof["mediaUrl"]).name)
+            for proof in report["proofs"]
+        ]
+        pdf_path = PDFS_DIR / f"{complaint_id}_Official_Notice.pdf"
+        generate_complaint_pdf(complaint, proof_paths, str(pdf_path))
+
+        SAVED_COMPLAINTS.insert(0, complaint)
+        save_json_store(COMPLAINTS_FILE, SAVED_COMPLAINTS)
+        report["status"] = "complaint_filed"
+        report["complaint_id"] = complaint_id
+        report["complaint_pdf_url"] = complaint["pdf_url"]
+        save_json_store(CUSTOMER_REPORTS_FILE, CUSTOMER_REPORTS)
+        return {"report": dict(report), "complaint": complaint}
+
 
 @app.post("/api/analyze_image_with_proofs")
 async def analyze_image_with_proofs(

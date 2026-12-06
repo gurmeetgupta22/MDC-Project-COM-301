@@ -27,6 +27,20 @@ pip-wheel-metadata/
 .env.*
 !.env.example
 !.env.*.example
+.aws/
+secrets/
+credentials/
+**/key.properties
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+**/service-account*.json
+**/*service_account*.json
+mobile_app/android/app/google-services.json
+mobile_app/ios/Runner/GoogleService-Info.plist
 
 # Jupyter
 .ipynb_checkpoints/
@@ -49,6 +63,16 @@ proofs_data/
 
 # Flutter and Android build artifacts
 mobile_app/build/
+# Publish the release APK while leaving the rest of Flutter's generated build output ignored.
+!mobile_app/build/
+mobile_app/build/*
+!mobile_app/build/app/
+mobile_app/build/app/*
+!mobile_app/build/app/outputs/
+mobile_app/build/app/outputs/*
+!mobile_app/build/app/outputs/flutter-apk/
+mobile_app/build/app/outputs/flutter-apk/*
+!mobile_app/build/app/outputs/flutter-apk/*.apk
 mobile_app/.dart_tool/
 mobile_app/.flutter-plugins
 mobile_app/.flutter-plugins-dependencies

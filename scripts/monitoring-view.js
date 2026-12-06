@@ -1,7 +1,7 @@
 /**
  * NagarDristhi: MONITORING VIEW CONTROLLER
  * Live camera feed tiles, MediaMTX RTSP/WebRTC stream status,
- * Geotagged video upload modal, and real-time detection ticker.
+ * Customer report navigation and real-time detection ticker.
  */
 
 const MonitoringView = window.MonitoringView = (() => {
@@ -41,9 +41,8 @@ const MonitoringView = window.MonitoringView = (() => {
             <i data-lucide="network"></i> MediaMTX Stream Hub
           </button>
 
-          <!-- Upload Geotagged Video from Phone/Dashcam -->
-          <button id="upload-geotag-btn" class="btn btn-primary btn-sm" title="Upload video with GPS geotag from phone or dashcam">
-            <i data-lucide="upload-cloud"></i> Upload Geotagged Video
+          <button id="customer-reports-btn" class="btn btn-primary btn-sm" title="Review customer-submitted pothole reports">
+            <i data-lucide="file-check-2"></i> Customer Reports
           </button>
 
           <!-- Analyze Image with 4 Proofs -->
@@ -90,7 +89,7 @@ const MonitoringView = window.MonitoringView = (() => {
                 <span>NO LIVE BUSES CONNECTED · 0 / 5 NODES STREAMING</span>
               </h4>
               <p id="stream-banner-desc" style="color:#94A3B8; font-size:12px; margin:4px 0 0;">
-                Awaiting live RTSP/WebRTC stream via <strong>MediaMTX</strong> (<code style="color:#FBBF24;">rtsp://localhost:8554</code>) or mobile phone recording upload with GPS geotag.
+                Awaiting live RTSP/WebRTC stream via <strong>MediaMTX</strong> (<code style="color:#FBBF24;">rtsp://localhost:8554</code>). Customer uploads use the server's Python YOLO medium inference and enter supervisor review as proof reports.
               </p>
             </div>
           </div>
@@ -143,8 +142,9 @@ const MonitoringView = window.MonitoringView = (() => {
     // MediaMTX Info modal
     containerEl.querySelector('#mediamtx-info-btn').addEventListener('click', openMediaMtxModal);
 
-    // Geotagged Video Upload modal
-    containerEl.querySelector('#upload-geotag-btn').addEventListener('click', openGeotagUploadModal);
+    containerEl.querySelector('#customer-reports-btn').addEventListener('click', () => {
+      window.App?.navigateTo('customer-reports');
+    });
 
     // ── Analyze Image → 4 Proofs & Automatic Complaint Filing ────────────────
     const analyzeBtn = containerEl.querySelector('#analyze-image-btn');
@@ -542,7 +542,7 @@ const MonitoringView = window.MonitoringView = (() => {
           <span style="color:#FDA4AF;">NO LIVE BUSES CONNECTED · 0 / 5 NODES STREAMING</span>
         `;
         bannerDesc.innerHTML = `
-          Awaiting live stream from mobile app (<code style="color:#FBBF24;">Start Live Stream</code>) or upload a road video for analysis. Click any bus tile to inspect.
+          Awaiting live stream from mobile app (<code style="color:#FBBF24;">Start Live Stream</code>). Customer Reports are reviewed in their dedicated section. Click any bus tile to inspect.
         `;
       }
     }
@@ -1004,170 +1004,6 @@ const MonitoringView = window.MonitoringView = (() => {
     if (window.App && window.App.showModal) {
       window.App.showModal('MediaMTX Streaming Architecture', bodyHtml);
     }
-  }
-
-  // ── MODAL: Upload Geotagged Video from Phone / Dashcam ──────────────────────
-  function openGeotagUploadModal() {
-    const bodyHtml = `
-      <div style="display:flex; flex-direction:column; gap:16px;">
-        <p style="font-size:12.5px; color:var(--text-secondary); margin:0;">
-          Select a video recorded from your mobile phone or vehicle dashcam. The video will be sent to the NagarDristhi Edge-AI model along with the mobile location geotag and timestamp.
-        </p>
-
-        <div style="display:flex; flex-direction:column; gap:6px;">
-          <label style="font-size:11px; font-weight:700; color:var(--text-primary); text-transform:uppercase;">
-            1. Select Video File (.mp4, .mov, .avi)
-          </label>
-          <input type="file" id="modal-video-file" accept="video/*" class="input-control" />
-        </div>
-
-        <div style="display:grid; grid-template-columns: 1fr 1fr; gap:12px;">
-          <div style="display:flex; flex-direction:column; gap:6px;">
-            <label style="font-size:11px; font-weight:700; color:var(--text-primary); text-transform:uppercase;">
-              2. Transit Bus Node
-            </label>
-            <select id="modal-video-bus" class="select-control">
-              <option value="Bus 1">Bus 1 (Srinagar City Express)</option>
-              <option value="Bus 2">Bus 2 (Smart Corridor 2)</option>
-              <option value="Bus 3">Bus 3 (NH-44 Bypass)</option>
-              <option value="Bus 4">Bus 4 (Heritage Route)</option>
-              <option value="Bus 5">Bus 5 (Inter-District Link)</option>
-            </select>
-          </div>
-
-          <div style="display:flex; flex-direction:column; gap:6px;">
-            <label style="font-size:11px; font-weight:700; color:var(--text-primary); text-transform:uppercase;">
-              Vehicle Speed (km/h)
-            </label>
-            <input type="number" id="modal-video-speed" class="input-control" value="38" />
-          </div>
-        </div>
-
-        <!-- GPS Geotag Section -->
-        <div style="background:#F8FAFC; border:1px solid #CBD5E1; padding:14px; border-radius:8px; display:flex; flex-direction:column; gap:10px;">
-          <div style="display:flex; justify-content:space-between; align-items:center;">
-            <span style="font-size:11px; font-weight:700; color:#0F172A; text-transform:uppercase;">
-              3. Mobile GPS Geotagging
-            </span>
-            <button id="modal-detect-gps-btn" type="button" class="btn btn-secondary btn-xs" style="padding:3px 8px;">
-              <i data-lucide="crosshair"></i> Detect My Current GPS
-            </button>
-          </div>
-
-          <div style="display:grid; grid-template-columns: 1fr 1fr; gap:10px;">
-            <div>
-              <label style="font-size:10px; color:#64748B;">Latitude (°N)</label>
-              <input type="number" step="0.0001" id="modal-video-lat" class="input-control" value="34.0837" />
-            </div>
-            <div>
-              <label style="font-size:10px; color:#64748B;">Longitude (°E)</label>
-              <input type="number" step="0.0001" id="modal-video-lng" class="input-control" value="74.7973" />
-            </div>
-          </div>
-          <div id="gps-status-msg" style="font-size:10.5px; color:#64748B; font-family:var(--font-mono);">
-            Default Sector: Srinagar Lal Chowk Corridor (J&K)
-          </div>
-        </div>
-
-        <div style="display:flex; justify-content:flex-end; gap:10px; margin-top:8px;">
-          <button id="modal-cancel-btn" class="btn btn-secondary btn-sm">Cancel</button>
-          <button id="modal-upload-submit-btn" class="btn btn-primary btn-sm">
-            <i data-lucide="zap"></i> Run AI Model & Capture 4 Proofs
-          </button>
-        </div>
-      </div>
-    `;
-
-    if (window.App && window.App.showModal) {
-      window.App.showModal('Upload Geotagged Video from Phone / Dashcam', bodyHtml);
-    }
-
-    // Modal DOM handlers
-    const modalWindow = document.getElementById('global-modal-window');
-    if (!modalWindow) return;
-
-    // Detect GPS button
-    const detectBtn = modalWindow.querySelector('#modal-detect-gps-btn');
-    const latInput = modalWindow.querySelector('#modal-video-lat');
-    const lngInput = modalWindow.querySelector('#modal-video-lng');
-    const statusMsg = modalWindow.querySelector('#gps-status-msg');
-
-    if (detectBtn && navigator.geolocation) {
-      detectBtn.addEventListener('click', () => {
-        statusMsg.textContent = 'Acquiring mobile GPS fix…';
-        navigator.geolocation.getCurrentPosition(
-          (pos) => {
-            latInput.value = pos.coords.latitude.toFixed(5);
-            lngInput.value = pos.coords.longitude.toFixed(5);
-            statusMsg.textContent = `📍 Geolocation fixed: ${pos.coords.latitude.toFixed(4)}°N, ${pos.coords.longitude.toFixed(4)}°E (Accurate to ${Math.round(pos.coords.accuracy)}m)`;
-            statusMsg.style.color = '#16A34A';
-          },
-          (err) => {
-            statusMsg.textContent = `GPS detection fallback to J&K Corridor: ${err.message}`;
-            statusMsg.style.color = '#DC2626';
-          },
-          { timeout: 7000 }
-        );
-      });
-    }
-
-    modalWindow.querySelector('#modal-cancel-btn').addEventListener('click', () => {
-      if (window.App && window.App.closeModal) window.App.closeModal();
-    });
-
-    const submitBtn = modalWindow.querySelector('#modal-upload-submit-btn');
-    submitBtn.addEventListener('click', async () => {
-      const fileInput = modalWindow.querySelector('#modal-video-file');
-      if (!fileInput.files || fileInput.files.length === 0) {
-        alert('Please choose a video file first.');
-        return;
-      }
-
-      const file = fileInput.files[0];
-      const busId = modalWindow.querySelector('#modal-video-bus').value;
-      const speed = parseFloat(modalWindow.querySelector('#modal-video-speed').value) || 36.0;
-      const lat = parseFloat(latInput.value) || 34.0837;
-      const lng = parseFloat(lngInput.value) || 74.7973;
-
-      submitBtn.disabled = true;
-      submitBtn.innerHTML = `<i data-lucide="loader-2" class="animate-spin"></i> Processing Video…`;
-      if (window.lucide) lucide.createIcons();
-
-      if (window.App) window.App.closeModal();
-
-      if (window.App) window.App.showToast({
-        title: `Uploading & Analyzing Video · ${busId}`,
-        desc: `Sampling dashcam frames and running YOLO pothole detection…`,
-        severity: 'live'
-      });
-
-      try {
-        const res = await DataLayer.uploadGeotaggedVideo(file, {
-          busId,
-          lat,
-          lng,
-          speed,
-          timestamp: new Date().toISOString()
-        });
-
-        if (window.App) window.App.showToast({
-          title: `✅ 4 PROOF IMAGES CAPTURED · ${res.complaint.id}`,
-          desc: `${res.complaint.pothole_count} Potholes Verified (Max Risk: ${res.complaint.risk_score.toFixed(2)}). Complaint queued in Supervision.`,
-          severity: 'high'
-        });
-
-        await loadFleetData();
-      } catch (err) {
-        console.error('Video upload error:', err);
-        if (window.App) window.App.showToast({
-          title: 'Video Processing Failed',
-          desc: err.message,
-          severity: 'high'
-        });
-      }
-    });
-
-    if (window.lucide) lucide.createIcons();
   }
 
   return {

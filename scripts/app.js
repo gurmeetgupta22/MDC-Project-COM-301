@@ -16,6 +16,11 @@ const App = window.App = (() => {
       navBtn: document.getElementById('nav-monitoring'),
       module: window.MonitoringView
     };
+    views['customer-reports'] = {
+      pane: document.getElementById('view-customer-reports'),
+      navBtn: document.getElementById('nav-customer-reports'),
+      module: window.CustomerReportsView
+    };
     views['proof'] = {
       pane: document.getElementById('view-proof'),
       navBtn: document.getElementById('nav-proof'),

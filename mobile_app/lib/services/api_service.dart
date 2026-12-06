@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -143,56 +142,76 @@ class ApiService {
     return null;
   }
 
-  Future<Map<String, dynamic>> uploadStreamVideo({
-    required Uint8List videoBytes,
-    required String filename,
-    required String busId,
-    required double lat,
-    required double lng,
-    required double speed,
-    required double heading,
-    String? timestamp,
+  Future<Map<String, dynamic>> submitCustomerReport({
+    required Map<String, dynamic> metadata,
+    required List<Uint8List> proofImages,
   }) async {
-    final uri = Uri.parse('$serverUrl/api/upload_stream_video');
-    final request = http.MultipartRequest('POST', uri);
-
-    request.fields['bus_id'] = busId;
-    request.fields['lat'] = lat.toString();
-    request.fields['lng'] = lng.toString();
-    request.fields['speed'] = speed.toString();
-    request.fields['heading'] = heading.toString();
-    if (timestamp != null) {
-      request.fields['timestamp'] = timestamp;
+    if (metadata['consent'] != true) {
+      throw ArgumentError('Explicit consent is required to send a report.');
+    }
+    if (proofImages.isEmpty || proofImages.length > 4) {
+      throw ArgumentError('A report must include between one and four proofs.');
     }
 
-    final multipartFile = http.MultipartFile.fromBytes(
-      'file',
-      videoBytes,
-      filename: filename,
-      contentType: MediaType('video', 'mp4'),
+    final request = http.MultipartRequest(
+      'POST',
+      Uri.parse('$serverUrl/api/customer-reports'),
     );
-    request.files.add(multipartFile);
-
+    request.fields['report_json'] = jsonEncode(metadata);
+    for (var index = 0; index < proofImages.length; index++) {
+      request.files.add(
+        http.MultipartFile.fromBytes(
+          'proof_files',
+          proofImages[index],
+          filename: 'customer_proof_${index + 1}.jpg',
+          contentType: MediaType('image', 'jpeg'),
+        ),
+      );
+    }
     final client = http.Client();
-    late final http.Response res;
     try {
-      res = await client
+      final streamedResponse = await client
           .send(request)
-          .then(http.Response.fromStream)
-          .timeout(
-            const Duration(minutes: 5),
-            onTimeout: () => throw TimeoutException(
-              'Video upload or server analysis exceeded 5 minutes. Try a shorter video.',
-            ),
-          );
+          .timeout(const Duration(seconds: 90));
+      final response = await http.Response.fromStream(streamedResponse);
+      final body = jsonDecode(response.body) as Map<String, dynamic>;
+      if (response.statusCode != 201) {
+        throw Exception(
+          body['detail']?.toString() ??
+              'Report submission failed (${response.statusCode}).',
+        );
+      }
+      final report = body['report'];
+      if (report is! Map<String, dynamic>) {
+        throw const FormatException(
+          'The server accepted the report without returning its record.',
+        );
+      }
+      return report;
     } finally {
       client.close();
     }
+  }
 
-    if (res.statusCode == 200) {
-      return jsonDecode(res.body);
-    } else {
-      throw Exception('Server error: ${res.statusCode} - ${res.body}');
+  Future<Map<String, dynamic>> analyzeCustomerMedia({
+    required Uint8List mediaBytes,
+    required String filename,
+  }) async {
+    final request = http.MultipartRequest(
+      'POST',
+      Uri.parse('$serverUrl/api/customer-reports/analyze'),
+    )..files.add(http.MultipartFile.fromBytes('file', mediaBytes, filename: filename));
+    final client = http.Client();
+    try {
+      final streamed = await client.send(request).timeout(const Duration(minutes: 5));
+      final response = await http.Response.fromStream(streamed);
+      final body = jsonDecode(response.body) as Map<String, dynamic>;
+      if (response.statusCode != 200) {
+        throw Exception(body['detail']?.toString() ?? 'Media analysis failed.');
+      }
+      return body;
+    } finally {
+      client.close();
     }
   }
 

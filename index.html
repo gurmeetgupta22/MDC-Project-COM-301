@@ -23,6 +23,7 @@
   <link rel="stylesheet" href="styles/layout.css" />
   <link rel="stylesheet" href="styles/components.css" />
   <link rel="stylesheet" href="styles/monitoring.css?v=3.1" />
+  <link rel="stylesheet" href="styles/customer-reports.css?v=1.0" />
   <link rel="stylesheet" href="styles/supervision.css" />
   <link rel="stylesheet" href="styles/heatmap.css" />
   <link rel="stylesheet" href="styles/testing.css" />
@@ -80,6 +81,14 @@
                 <span>Monitoring</span>
               </span>
               <span class="live-pill" style="font-size:9px; padding:1px 5px;">LIVE</span>
+            </button>
+          </li>
+          <li>
+            <button id="nav-customer-reports" class="nav-btn">
+              <span class="nav-btn-content">
+                <i data-lucide="file-check-2"></i>
+                <span>Customer Reports</span>
+              </span>
             </button>
           </li>
           <li>
@@ -153,6 +162,10 @@
           <!-- Populated by scripts/monitoring-view.js -->
         </section>
 
+        <section id="view-customer-reports" class="view-pane">
+          <!-- Populated by scripts/customer-reports-view.js -->
+        </section>
+
         <!-- 2. Proof Library View -->
         <section id="view-proof" class="view-pane">
           <!-- Populated by scripts/proof-view.js -->
@@ -201,13 +214,14 @@
 
   <!-- Application Logic Modules -->
   <script src="scripts/media-generator.js?v=3.0"></script>
-  <script src="scripts/data-layer.js?v=3.0"></script>
-  <script src="scripts/monitoring-view.js?v=3.1"></script>
+  <script src="scripts/data-layer.js?v=3.2"></script>
+  <script src="scripts/monitoring-view.js?v=3.2"></script>
+  <script src="scripts/customer-reports-view.js?v=1.0"></script>
   <script src="scripts/proof-view.js?v=3.0"></script>
   <script src="scripts/complaints-view.js?v=3.0"></script>
   <script src="scripts/supervision-view.js?v=3.0"></script>
   <script src="scripts/heatmap-view.js?v=3.0"></script>
   <script src="scripts/testing-view.js?v=3.0"></script>
-  <script src="scripts/app.js?v=3.0"></script>
+  <script src="scripts/app.js?v=3.2"></script>
 </body>
 </html>

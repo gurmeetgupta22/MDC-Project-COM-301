@@ -2,12 +2,12 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
-import 'package:image_picker/image_picker.dart';
 
 import '../theme/app_theme.dart';
 import '../services/location_service.dart';
 import '../services/api_service.dart';
 import '../services/mediamtx_live_stream_service.dart';
+import 'customer_report_screen.dart';
 import 'proof_history_screen.dart';
 import 'settings_screen.dart';
 
@@ -23,12 +23,10 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
   final ApiService _apiService = ApiService();
   final MediaMtxLiveStreamService _liveStreamService =
       MediaMtxLiveStreamService();
-  final ImagePicker _picker = ImagePicker();
 
   final RTCVideoRenderer _videoRenderer = RTCVideoRenderer();
   bool _cameraReady = false;
   String? _cameraError;
-  bool _isUploadingGallery = false;
   int _framesSent = 0;
   int _potholesDetected = 0;
   int _proofSetsSaved = 0;
@@ -342,63 +340,18 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
     }
   }
 
-  Future<void> _pickAndUploadGalleryVideo() async {
-    try {
-      final picked = await _picker.pickVideo(source: ImageSource.gallery);
-      if (picked == null) return;
-
-      setState(() => _isUploadingGallery = true);
-      final bytes = await picked.readAsBytes();
-
-      final res = await _apiService.uploadStreamVideo(
-        videoBytes: bytes,
-        filename: picked.name.isNotEmpty ? picked.name : 'gallery_video.mp4',
-        busId: _selectedBus,
-        lat: _telemetry.latitude,
-        lng: _telemetry.longitude,
-        speed: _telemetry.speedKmh,
-        heading: _telemetry.heading,
-        timestamp: DateTime.now().toUtc().toIso8601String(),
-      );
-
-      if (!mounted) return;
-      setState(() => _isUploadingGallery = false);
-
-      final complaint = res['complaint'] ?? {};
-      final proofs = res['proofs'] as List<dynamic>? ?? [];
-      showDialog(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          backgroundColor: AppTheme.surfaceDark,
-          title: const Text(
-            'VIDEO ANALYZED · 4 PROOFS SAVED',
-            style: TextStyle(fontSize: 14, color: AppTheme.successGreen),
-          ),
-          content: Text(
-            'Complaint ID: ${complaint['id'] ?? 'CMP-NEW'}\n'
-            'Potholes Detected: ${complaint['pothole_count'] ?? 3}\n'
-            'Risk Score: ${((complaint['risk_score'] ?? 0.81) as num).toStringAsFixed(2)}\n'
-            'Proof Frames Captured: ${proofs.length}\n'
-            'Geotag: ${_telemetry.latitude.toStringAsFixed(4)}°N, ${_telemetry.longitude.toStringAsFixed(4)}°E',
-            style: const TextStyle(fontSize: 12, height: 1.5),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text(
-                'OK',
-                style: TextStyle(color: AppTheme.goldAccent),
-              ),
-            ),
-          ],
+  Future<void> _openCustomerReport() async {
+    final submitted = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (_) => CustomerReportScreen(currentTelemetry: _telemetry),
+      ),
+    );
+    if (submitted == true && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Customer report sent for supervisor review.'),
         ),
       );
-    } catch (e) {
-      if (mounted) {
-        setState(() => _isUploadingGallery = false);
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('Gallery upload failed: $e')));
-      }
     }
   }
 
@@ -473,28 +426,6 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
               ],
             ),
           ),
-          if (_isUploadingGallery)
-            Container(
-              color: Colors.black.withOpacity(0.85),
-              child: Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: const [
-                    CircularProgressIndicator(color: AppTheme.goldAccent),
-                    SizedBox(height: 16),
-                    Text(
-                      'Uploading video and analyzing up to 40 frames.\n'
-                      'Please keep the app open (maximum 5 minutes).',
-                      style: TextStyle(
-                        fontFamily: 'monospace',
-                        color: AppTheme.goldBright,
-                        height: 1.5,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
         ],
       ),
     );
@@ -865,10 +796,10 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
     return Column(
       children: [
         OutlinedButton.icon(
-          onPressed: _isStreaming ? null : _pickAndUploadGalleryVideo,
-          icon: const Icon(Icons.upload_file, color: AppTheme.goldBright),
+          onPressed: _isStreaming ? null : _openCustomerReport,
+          icon: const Icon(Icons.image_search, color: AppTheme.goldBright),
           label: const Text(
-            'UPLOAD A VIDEO',
+            'UPLOAD A VIDEO OR IMAGE',
             style: TextStyle(
               color: AppTheme.textLight,
               fontSize: 12,
@@ -882,7 +813,7 @@ class _HomeStreamScreenState extends State<HomeStreamScreen> {
         ),
         const SizedBox(height: 10),
         Text(
-          'Start Live Stream opens the camera and sends live frames to the AI model with GPS.\nUpload a Video analyzes a saved road video with geotagging.',
+          'Start Live Stream publishes live camera video.\nUpload a Video or Image runs AI on this device and sends only approved proof images.',
           textAlign: TextAlign.center,
           style: TextStyle(
             fontSize: 10,

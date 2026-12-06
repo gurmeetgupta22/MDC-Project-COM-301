@@ -282,82 +282,49 @@ const DataLayer = window.DataLayer = (() => {
     return await checkBackendConnection();
   }
 
-  /**
-   * Upload video streamed/recorded from phone or dashcam with Geotag.
-   * Runs YOLO inference, collects 4 proof images, files complaint with risk > 0.50.
-   */
-  async function uploadGeotaggedVideo(videoFile, metadata = {}) {
-    const busId = metadata.busId || "Bus 1";
-    const lat = metadata.lat !== undefined ? metadata.lat : 34.0837;
-    const lng = metadata.lng !== undefined ? metadata.lng : 74.7973;
-    const speed = metadata.speed !== undefined ? metadata.speed : 36.0;
-    const heading = metadata.heading !== undefined ? metadata.heading : 110.0;
-    const timestamp = metadata.timestamp || new Date().toISOString();
-
-    const form = new FormData();
-    form.append("file", videoFile);
-    form.append("bus_id", busId);
-    form.append("lat", lat);
-    form.append("lng", lng);
-    form.append("speed", speed);
-    form.append("heading", heading);
-    form.append("timestamp", timestamp);
-
-    const res = await fetch(`${BACKEND_URL}/api/upload_stream_video`, {
-      method: "POST",
-      body: form
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || err.error || `Server responded with ${res.status}`);
+  async function getCustomerReports() {
+    const response = await fetch(`${BACKEND_URL}/api/customer-reports`);
+    if (!response.ok) {
+      throw new Error(`Could not load customer reports (${response.status}).`);
     }
-    const data = await res.json();
+    const data = await response.json();
+    return Array.isArray(data.reports) ? data.reports : [];
+  }
 
-    // Mark bus as online with uploaded feed
-    const bus = buses.find(b => b.id === busId) || buses[0];
-    bus.status = "online";
-    bus.isLocalVideoStreaming = true;
-    bus.cameraStatus = "STREAMING (Mobile Video)";
-    bus.fps = 30.0;
-    bus.lat = lat;
-    bus.lng = lng;
-    bus.speed = speed;
+  async function reviewCustomerReport(reportId, action) {
+    const response = await fetch(
+      `${BACKEND_URL}/api/customer-reports/${encodeURIComponent(reportId)}/review`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      }
+    );
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data.detail || `Could not review report (${response.status}).`);
+    }
+    return data.report;
+  }
 
-    // Inject 4+ proofs into events array
-    if (data.proofs && data.proofs.length > 0) {
-      data.proofs.forEach(p => {
-        const proofEvent = {
-          id: p.id,
-          busId: p.busId,
-          timestamp: p.timestamp,
-          gpsLat: p.gpsLat,
-          gpsLng: p.gpsLng,
-          type: "pothole",
-          severity: "high",
-          confidence: p.confidence,
-          mediaType: "image",
-          mediaUrl: `${BACKEND_URL}${p.mediaUrl}`,
-          thumbnailBase64: p.thumbnailBase64,
-          status: "pending_review",
-          notes: p.notes,
-          isProofCollection: true
-        };
-        events.unshift(proofEvent);
-      });
+  async function fileCustomerReportComplaint(reportId) {
+    const response = await fetch(
+      `${BACKEND_URL}/api/customer-reports/${encodeURIComponent(reportId)}/file-complaint`,
+      { method: 'POST' }
+    );
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data.detail || `Could not file complaint (${response.status}).`);
     }
 
-    // Inject complaint into complaints array
     if (data.complaint) {
-      const newC = {
+      const complaint = {
         ...data.complaint,
-        pdfUrl: `${BACKEND_URL}${data.complaint.pdf_url}`
+        pdfUrl: `${BACKEND_URL}${data.complaint.pdf_url}`,
       };
-      complaints.unshift(newC);
-      emit("newEvent", { bus, complaint: newC });
-      emit("complaintUpdated", { action: "created", complaint: newC });
+      complaints.unshift(complaint);
+      emit('complaintUpdated', { action: 'created', complaint });
     }
-
-    emit("busStatusChanged", { buses });
     return data;
   }
 
@@ -872,7 +839,9 @@ const DataLayer = window.DataLayer = (() => {
     checkBackendConnection,
     runInference,
     runVideoInference,
-    uploadGeotaggedVideo,
+    getCustomerReports,
+    reviewCustomerReport,
+    fileCustomerReportComplaint,
     analyzeImageWithProofs,
     getStreamConfig,
     getStreamTelemetry,
