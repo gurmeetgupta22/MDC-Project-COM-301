@@ -101,6 +101,6 @@ Thumbs.db
 Desktop.ini
 
 # MediaMTX binary and generated TLS keys
-mediamtx/mediamtx
+mediamtx/mediamtx.yml
 mediamtx/auto.key
 mediamtx/auto.crt
