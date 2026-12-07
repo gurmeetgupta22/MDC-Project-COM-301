@@ -58,6 +58,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["*"],
+    expose_headers=["Location", "ETag", "Accept-Patch"],
 )
 
 # ── Storage Directories ────────────────────────────────────────────────────────
@@ -87,43 +88,11 @@ async def serve_dashboard():
         return FileResponse(str(idx))
     return JSONResponse({"status": "ok", "message": "NagarDristhi AI Server Running"})
 
-# ── Model Cache ────────────────────────────────────────────────────────────────
-_model_cache: dict = {}
-
+# ── Shared model cache ─────────────────────────────────────────────────────────
 def get_model(name: str = "general"):
-    """Lazy-load YOLO model weights."""
-    if name not in _model_cache:
-        import torch
-
-        if not torch.cuda.is_available():
-            cpu_threads = min(4, os.cpu_count() or 1)
-            torch.set_num_threads(cpu_threads)
-            try:
-                torch.set_num_interop_threads(1)
-            except RuntimeError as exc:
-                print(f"[NagarDristhi AI] Could not set Torch inter-op threads: {exc}")
-
-        from ultralytics import YOLO
-        candidate_weights = [
-            "best.pt",
-            "weights/best.pt",
-            "runs/detect/train/weights/best.pt",
-            "runs/detect/pothole_yolo11/weights/best.pt",
-            "yolo11m.pt",
-            "yolo11n.pt"
-        ]
-        chosen = None
-        for path in candidate_weights:
-            if os.path.exists(path):
-                chosen = path
-                break
-        
-        if not chosen:
-            chosen = "yolo11n.pt"
-            
-        print(f"🤖 [NagarDristhi AI] Loading YOLO model from: {chosen}")
-        _model_cache[name] = YOLO(chosen)
-    return _model_cache[name]
+    """Use the same lazily-loaded YOLO instance as customer report inference."""
+    from medium_inference import get_model as get_shared_model
+    return get_shared_model()
 
 # ── In-Memory & Persistent State ───────────────────────────────────────────────
 # Active MediaMTX streams registry (keyed by bus_id)
@@ -187,6 +156,34 @@ CUSTOMER_REPORTS: List[Dict[str, Any]] = load_json_store(CUSTOMER_REPORTS_FILE, 
 CUSTOMER_VIDEO_JOBS_LOCK = threading.Lock()
 CUSTOMER_VIDEO_PROCESSING_LOCK = threading.Lock()
 CUSTOMER_REPORTS_LOCK = threading.Lock()
+STORE_LOCK = threading.Lock()
+
+MAX_SAVED_COMPLAINTS = 500
+MAX_SAVED_PROOFS = 500
+
+def _remember_recent(records: List[Dict[str, Any]], record: Dict[str, Any], limit: int):
+    """Keep only the newest bounded slice of a process-local JSON-backed store."""
+    with STORE_LOCK:
+        records.insert(0, record)
+        del records[limit:]
+
+def _remember_proof(record: Dict[str, Any]):
+    """Persist proof metadata only; image bytes live in proof files, not RAM/JSON."""
+    compact = {key: value for key, value in record.items() if key != "thumbnailBase64"}
+    _remember_recent(SAVED_PROOFS, compact, MAX_SAVED_PROOFS)
+
+# Compact older records as well as future additions. Older releases stored the
+# same proof images inline as base64, causing JSON and process memory to grow.
+SAVED_COMPLAINTS[:] = SAVED_COMPLAINTS[:MAX_SAVED_COMPLAINTS]
+SAVED_PROOFS[:] = [
+    {key: value for key, value in proof.items() if key != "thumbnailBase64"}
+    for proof in SAVED_PROOFS[:MAX_SAVED_PROOFS]
+]
+CUSTOMER_VIDEO_JOBS[:] = CUSTOMER_VIDEO_JOBS[:100]
+CUSTOMER_REPORTS[:] = CUSTOMER_REPORTS[:500]
+save_json_store(COMPLAINTS_FILE, SAVED_COMPLAINTS)
+save_json_store(PROOFS_FILE, SAVED_PROOFS)
+save_json_store(CUSTOMER_REPORTS_FILE, CUSTOMER_REPORTS)
 for _job in CUSTOMER_VIDEO_JOBS:
     if _job.get("status") in {"queued", "processing"}:
         _job["status"] = "failed"
@@ -585,7 +582,7 @@ def _save_live_proof_set_sync(bus_id: str, frames_to_save: List[Dict[str, Any]],
             "notes": f"Live Stream Proof #{idx+1}: Pothole (Risk {item['max_conf']:.2f}) on {loc_name}."
         }
         proof_records.append(pr)
-        SAVED_PROOFS.insert(0, pr)
+        _remember_proof(pr)
 
     scores = sorted({c for item in frames_to_save for c in item["all_confs"]}, reverse=True)[:3]
     max_risk = max(scores)
@@ -615,7 +612,7 @@ def _save_live_proof_set_sync(bus_id: str, frames_to_save: List[Dict[str, Any]],
         "reviewedAt": None,
         "pdf_url": f"/api/complaints/{complaint_uid}/pdf"
     }
-    SAVED_COMPLAINTS.insert(0, comp)
+    _remember_recent(SAVED_COMPLAINTS, comp, MAX_SAVED_COMPLAINTS)
     save_json_store(COMPLAINTS_FILE, SAVED_COMPLAINTS)
     save_json_store(PROOFS_FILE, SAVED_PROOFS)
     try:
@@ -817,6 +814,9 @@ def upload_stream_video(
         )
 
         detections_by_frame = []
+        # Keep image arrays only for the four strongest proof candidates. The
+        # complete sampled video history is represented by small metadata only.
+        candidate_frames = []
         frame_idx = 0
 
         while True:
@@ -841,14 +841,24 @@ def upload_stream_video(
                                 "bbox": xyxy
                             })
 
-                detections_by_frame.append({
+                frame_record = {
                     "frame_idx": frame_idx,
                     "second": round(frame_idx / video_fps, 1),
                     "potholes": potholes_in_frame,
                     "max_conf": max([p["confidence"] for p in potholes_in_frame], default=0.0),
-                    "raw_frame": frame.copy(),
-                    "annotated_frame": res.plot()
-                })
+                }
+                detections_by_frame.append(frame_record)
+                if potholes_in_frame:
+                    candidate_frames.append({
+                        **frame_record,
+                        "annotated_frame": res.plot(),
+                    })
+                    candidate_frames.sort(
+                        key=lambda item: (len(item["potholes"]), item["max_conf"]),
+                        reverse=True,
+                    )
+                    del candidate_frames[4:]
+                del res, frame, boxes
                 if len(detections_by_frame) >= max_sampled_frames:
                     break
             else:
@@ -866,6 +876,10 @@ def upload_stream_video(
 
         frames_with_potholes = [f for f in detections_by_frame if len(f["potholes"]) > 0]
         frames_with_potholes.sort(key=lambda x: (len(x["potholes"]), x["max_conf"]), reverse=True)
+        candidate_frames.sort(
+            key=lambda item: (len(item["potholes"]), item["max_conf"]),
+            reverse=True,
+        )
 
         proof_records = []
         proof_file_paths = []
@@ -877,9 +891,6 @@ def upload_stream_video(
                 f"CMP-{datetime.now(timezone.utc).strftime('%Y%m%d')}-"
                 f"{int(time.time() * 1000) % 100000:05d}"
             )
-            candidate_frames = frames_with_potholes[:4]
-        else:
-            candidate_frames = []
 
         for i, c_frame_data in enumerate(candidate_frames):
             base_annotated = c_frame_data["annotated_frame"].copy()
@@ -939,7 +950,7 @@ def upload_stream_video(
                 "notes": f"Proof Frame #{i+1}: Verified pothole defect (Risk {max_c:.2f}) on {loc_name}."
             }
             proof_records.append(proof_record)
-            SAVED_PROOFS.insert(0, proof_record)
+            _remember_proof(proof_record)
 
         total_potholes = sum(len(f["potholes"]) for f in frames_with_potholes)
         max_risk = max((f["max_conf"] for f in frames_with_potholes), default=0.0)
@@ -974,7 +985,7 @@ def upload_stream_video(
                 "reviewedAt": None,
                 "pdf_url": f"/api/complaints/{complaint_uid}/pdf"
             }
-            SAVED_COMPLAINTS.insert(0, complaint_record)
+            _remember_recent(SAVED_COMPLAINTS, complaint_record, MAX_SAVED_COMPLAINTS)
             save_json_store(COMPLAINTS_FILE, SAVED_COMPLAINTS)
 
             pdf_path = PDFS_DIR / f"{complaint_uid}_Official_Notice.pdf"
@@ -1313,66 +1324,89 @@ async def analyze_customer_media(file: UploadFile = File(...)):
     suffix = Path(file.filename).suffix.lower()
     if suffix not in {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".mp4", ".m4v", ".mov", ".avi", ".mkv", ".webm", ".3gp"}:
         raise HTTPException(status_code=415, detail="Unsupported image or video format.")
-    contents = await file.read()
-    if not contents or len(contents) > 200 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="Media must be non-empty and under 200 MB.")
-
-    import numpy as np
     from medium_inference import medium_detect
+    staged_path = None
+    capture = None
+    proofs = []
+    detection_count = 0
+    max_confidence = 0.0
+    frames_analyzed = 0
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix, dir=str(DATA_DIR)) as staged:
+            staged_path = staged.name
+            uploaded_size = 0
+            while True:
+                chunk = file.file.read(1024 * 1024)
+                if not chunk:
+                    break
+                uploaded_size += len(chunk)
+                if uploaded_size > 200 * 1024 * 1024:
+                    raise HTTPException(status_code=400, detail="Media must be non-empty and under 200 MB.")
+                staged.write(chunk)
+        if uploaded_size == 0:
+            raise HTTPException(status_code=400, detail="Media must be non-empty and under 200 MB.")
 
-    frames = []
-    staged_image_path = None
-    if suffix in {".jpg", ".jpeg", ".png", ".webp", ".bmp"}:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix, dir=str(DATA_DIR)) as staged:
-            staged.write(contents)
-            staged_image_path = staged.name
-        # Pass the original file path to Ultralytics, matching test_pothole.py and
-        # preserving EXIF orientation the phone may have attached to the image.
-        frames = [(0.0, staged_image_path)]
-    else:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix, dir=str(DATA_DIR)) as staged:
-            staged.write(contents)
-            video_path = staged.name
-        capture = cv2.VideoCapture(video_path)
-        try:
+        image_suffixes = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+        if suffix in image_suffixes:
+            # Pass the path to YOLO to preserve the phone image's EXIF orientation.
+            frame_iter = [(0.0, staged_path)]
+            frame_count = 1
+            fps = 1.0
+        else:
+            capture = cv2.VideoCapture(staged_path)
             if not capture.isOpened():
                 raise HTTPException(status_code=400, detail="Could not read the selected video.")
             fps = capture.get(cv2.CAP_PROP_FPS) or 1.0
             frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
             if frame_count < 1:
                 raise HTTPException(status_code=400, detail="The video contains no readable frames.")
-            count = min(40, frame_count)
-            for index in range(count):
+            frame_iter = None
+
+        count = min(40, frame_count)
+        for index in range(count):
+            if frame_iter is not None:
+                second, frame_input = frame_iter[index]
+            else:
                 frame_index = round(index * (frame_count - 1) / max(1, count - 1))
                 capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
-                ok, frame = capture.read()
-                if ok:
-                    frames.append((frame_index / fps, Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))))
-        finally:
-            capture.release()
-            os.remove(video_path)
+                ok, frame_input = capture.read()
+                if not ok:
+                    continue
+                second = frame_index / fps
 
-    proofs = []
-    detection_count = 0
-    max_confidence = 0.0
-    try:
-        for second, frame in frames:
-            annotated, detections = medium_detect(frame, conf=0.25)
+            annotated, detections = medium_detect(frame_input, conf=0.25)
+            frames_analyzed += 1
             detection_count += len(detections)
             confidence = max((item["confidence"] for item in detections), default=0.0)
             max_confidence = max(max_confidence, confidence)
-            if detections:
-                out = io.BytesIO()
-                annotated.save(out, format="JPEG", quality=85)
-                proofs.append({"frame_second": second, "confidence": confidence,
-                               "image_base64": base64.b64encode(out.getvalue()).decode("ascii")})
+
+            # Encode only the four strongest proof frames; do not retain every
+            # decoded video frame or every annotated image in memory.
+            if detections and (len(proofs) < 4 or confidence > proofs[-1]["confidence"]):
+                with io.BytesIO() as out:
+                    annotated.save(out, format="JPEG", quality=85)
+                    proof = {
+                        "frame_second": second,
+                        "confidence": confidence,
+                        "image_base64": base64.b64encode(out.getbuffer()).decode("ascii"),
+                    }
+                proofs.append(proof)
+                proofs.sort(key=lambda item: item["confidence"], reverse=True)
+                del proofs[4:]
+
+            if hasattr(frame_input, "close"):
+                frame_input.close()
+            annotated.close()
+            del annotated, detections
     finally:
-        if staged_image_path:
-            os.remove(staged_image_path)
-    proofs.sort(key=lambda item: item["confidence"], reverse=True)
+        if capture is not None:
+            capture.release()
+        if staged_path and os.path.exists(staged_path):
+            os.remove(staged_path)
+
     proofs = sorted(proofs[:4], key=lambda item: item["frame_second"])
     from medium_inference import find_best_weights
-    return {"frames_analyzed": len(frames), "detection_count": detection_count,
+    return {"frames_analyzed": frames_analyzed, "detection_count": detection_count,
             "max_confidence": max_confidence, "model_version": "YOLO11m-PC-Python",
             "weights": Path(find_best_weights()).name, "confidence_threshold": 0.25,
             "proofs": proofs}
@@ -1468,7 +1502,7 @@ async def file_customer_report_complaint(report_id: str):
         pdf_path = PDFS_DIR / f"{complaint_id}_Official_Notice.pdf"
         generate_complaint_pdf(complaint, proof_paths, str(pdf_path))
 
-        SAVED_COMPLAINTS.insert(0, complaint)
+        _remember_recent(SAVED_COMPLAINTS, complaint, MAX_SAVED_COMPLAINTS)
         save_json_store(COMPLAINTS_FILE, SAVED_COMPLAINTS)
         report["status"] = "complaint_filed"
         report["complaint_id"] = complaint_id
@@ -1578,7 +1612,7 @@ async def analyze_image_with_proofs(
             "notes": f"Proof Frame #{i+1}: Pothole cavity (Risk {conf_val:.2f}) verified on {loc_name}."
         }
         proof_records.append(proof_record)
-        SAVED_PROOFS.insert(0, proof_record)
+        _remember_proof(proof_record)
 
     individual_scores = [p["confidence"] for p in detected_potholes]
     max_risk = max(individual_scores)
@@ -1610,7 +1644,7 @@ async def analyze_image_with_proofs(
         "pdf_url": f"/api/complaints/{complaint_uid}/pdf"
     }
 
-    SAVED_COMPLAINTS.insert(0, complaint_record)
+    _remember_recent(SAVED_COMPLAINTS, complaint_record, MAX_SAVED_COMPLAINTS)
     save_json_store(COMPLAINTS_FILE, SAVED_COMPLAINTS)
     save_json_store(PROOFS_FILE, SAVED_PROOFS)
 

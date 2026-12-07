@@ -6,6 +6,7 @@ from ultralytics import YOLO
 
 _model = None
 _model_weights = None
+_model_lock = threading.Lock()
 _inference_lock = threading.Lock()
 
 def find_best_weights() -> str:
@@ -24,16 +25,15 @@ def find_best_weights() -> str:
             return str(path)
     return str(base_dir / "yolo11m.pt")
 
-def medium_inference(image_or_path, weights_path: str = None):
-    """
-    Run inference on an image (PIL Image or file path) using YOLOv11m / best weights.
-    Returns: annotated PIL Image.
-    """
+
+def get_model(weights_path: str = None):
+    """Return the process-wide YOLO model, loading it only once."""
     if weights_path is None:
         weights_path = find_best_weights()
+    weights_path = str(Path(weights_path).resolve())
 
     global _model, _model_weights
-    with _inference_lock:
+    with _model_lock:
         if _model is None or _model_weights != weights_path:
             import torch
             if not torch.cuda.is_available():
@@ -44,7 +44,19 @@ def medium_inference(image_or_path, weights_path: str = None):
                     pass
             _model = YOLO(weights_path)
             _model_weights = weights_path
-        results = _model(image_or_path)
+        return _model
+
+def medium_inference(image_or_path, weights_path: str = None):
+    """
+    Run inference on an image (PIL Image or file path) using YOLOv11m / best weights.
+    Returns: annotated PIL Image.
+    """
+    if weights_path is None:
+        weights_path = find_best_weights()
+
+    with _inference_lock:
+        model = get_model(weights_path)
+        results = model(image_or_path)
 
     for r in results:
         im_bgr = r.plot()
@@ -56,19 +68,9 @@ def medium_detect(image_or_path, weights_path: str = None, conf: float = 0.25):
     """Run the PC medium model and return plotted image plus normalized detections."""
     if weights_path is None:
         weights_path = find_best_weights()
-    global _model, _model_weights
     with _inference_lock:
-        if _model is None or _model_weights != weights_path:
-            import torch
-            if not torch.cuda.is_available():
-                torch.set_num_threads(min(4, os.cpu_count() or 1))
-                try:
-                    torch.set_num_interop_threads(1)
-                except RuntimeError:
-                    pass
-            _model = YOLO(weights_path)
-            _model_weights = weights_path
-        result = _model(image_or_path, conf=conf, verbose=False)[0]
+        model = get_model(weights_path)
+        result = model(image_or_path, conf=conf, verbose=False)[0]
     annotated = Image.fromarray(result.plot()[..., ::-1])
     width, height = result.orig_shape[1], result.orig_shape[0]
     detections = []
