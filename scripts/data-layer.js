@@ -137,11 +137,12 @@ const DataLayer = window.DataLayer = (() => {
   const BACKEND_URL = (() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get("backend")) return params.get("backend").replace(/\/+$/, "");
-    if (window.location.protocol.startsWith("http") && (window.location.port === "8000" || window.location.hostname.includes("trycloudflare.com") || window.location.hostname.includes("lhr.life") || window.location.hostname.includes("ngrok"))) {
+    const hostname = window.location.hostname;
+    if (window.location.protocol.startsWith("http") && (window.location.port === "8000" || hostname === "localhost" || hostname === "127.0.0.1" || hostname.includes("trycloudflare.com") || hostname.includes("lhr.life") || hostname.includes("ngrok"))) {
       return window.location.origin;
     }
-    return "http://localhost:8000";
-  })(); // FastAPI server address (auto-detects public tunnel or localhost)
+    return "https://mdc-project-com-301.onrender.com";
+  })(); // FastAPI address; local servers and an explicit ?backend= override remain supported.
 
   function isBackendConnected() {
     return backendModelConnected;
@@ -455,7 +456,7 @@ const DataLayer = window.DataLayer = (() => {
     if (!backendModelConnected) {
       const ok = await checkBackendConnection();
       if (!ok) {
-        throw new Error("Backend not reachable at http://localhost:8000. Ensure uvicorn app:app is running.");
+        throw new Error(`Backend not reachable at ${BACKEND_URL}. Check that the API is live and CORS allows this site.`);
       }
     }
 
