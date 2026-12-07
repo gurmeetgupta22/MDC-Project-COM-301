@@ -141,8 +141,8 @@ const DataLayer = window.DataLayer = (() => {
     if (window.location.protocol.startsWith("http") && (window.location.port === "8000" || hostname === "localhost" || hostname === "127.0.0.1" || hostname.includes("trycloudflare.com") || hostname.includes("lhr.life") || hostname.includes("ngrok"))) {
       return window.location.origin;
     }
-    return "https://mdc-project-com-301.onrender.com";
-  })(); // FastAPI address; local servers and an explicit ?backend= override remain supported.
+    return "http://localhost:8000";
+  })(); // Local FastAPI + MediaMTX host; an explicit ?backend= override remains supported.
 
   function isBackendConnected() {
     return backendModelConnected;

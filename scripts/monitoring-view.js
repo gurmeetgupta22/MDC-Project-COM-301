@@ -246,10 +246,14 @@ const MonitoringView = window.MonitoringView = (() => {
 
   function startWhepPlayer(busId, videoEl, streamUrl, keyPrefix = 'tile') {
     const key = `${keyPrefix}:${busId}`;
+    const backendHost = new URL(DataLayer.BACKEND_URL).hostname;
+    const isLocalBackend = backendHost === 'localhost' || backendHost === '127.0.0.1';
+    const mediaPath = busId.toLowerCase().replace(/[^a-z0-9_-]/g, '');
     activeTilePollers[key]?.cleanup();
     const state = {
       cancelled: false,
       pc: null,
+      hlsPlayer: null,
       sessionUrl: null,
       fpsTimer: null,
       frameWatchdogTimer: null,
@@ -334,10 +338,16 @@ const MonitoringView = window.MonitoringView = (() => {
         state.pc.close();
         state.pc = null;
       }
+      if (state.hlsPlayer) {
+        state.hlsPlayer.destroy();
+        state.hlsPlayer = null;
+      }
       videoEl.removeEventListener('loadedmetadata', syncVideoOrientation);
       videoEl.removeEventListener('resize', syncVideoOrientation);
       window.removeEventListener('resize', syncVideoOrientation);
       videoEl.srcObject = null;
+      videoEl.removeAttribute('src');
+      videoEl.load();
       setTileStatus('');
       delete activeTilePollers[key];
     };
@@ -351,6 +361,10 @@ const MonitoringView = window.MonitoringView = (() => {
       closeSession();
       if (state.pc === peer) state.pc = null;
       if (peer) peer.close();
+      if (state.hlsPlayer) {
+        state.hlsPlayer.destroy();
+        state.hlsPlayer = null;
+      }
       if (state.fpsTimer) {
         clearInterval(state.fpsTimer);
         state.fpsTimer = null;
@@ -364,6 +378,8 @@ const MonitoringView = window.MonitoringView = (() => {
         state.disconnectTimer = null;
       }
       videoEl.srcObject = null;
+      videoEl.removeAttribute('src');
+      videoEl.load();
       videoEl.dataset.streamError = error.message;
       setTileStatus('Reconnecting live video…');
       const delay = state.retryDelay;
@@ -380,10 +396,54 @@ const MonitoringView = window.MonitoringView = (() => {
       state.lastVideoFrameAt = 0;
       state.answerReceivedAt = 0;
       setTileStatus('Connecting to live video…');
+
+      // On a local install, use MediaMTX HLS over HTTP. This avoids browser ICE,
+      // STUN, and UDP firewall issues while keeping WHEP for remote deployments.
+      if (isLocalBackend) {
+        const hlsUrl = `http://127.0.0.1:8888/live/${encodeURIComponent(mediaPath)}/index.m3u8`;
+        if (window.Hls && window.Hls.isSupported()) {
+          const hls = new window.Hls({
+            lowLatencyMode: true,
+            liveSyncDurationCount: 2,
+            liveMaxLatencyDurationCount: 4,
+            manifestLoadingTimeOut: 10000,
+            fragLoadingTimeOut: 10000,
+          });
+          state.hlsPlayer = hls;
+          hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+            if (state.cancelled || attempt !== state.attempt) return;
+            state.answerReceivedAt = performance.now();
+            setTileStatus('Waiting for local video frames…');
+            videoEl.play().catch(error => scheduleRetry(error, null, attempt));
+            startPlaybackFrameCounter(attempt);
+            startFrameWatchdog(attempt, null);
+          });
+          hls.on(window.Hls.Events.ERROR, (_event, data) => {
+            if (data.fatal) {
+              scheduleRetry(new Error(`Local HLS playback failed: ${data.details || data.type}`), null, attempt);
+            }
+          });
+          hls.loadSource(hlsUrl);
+          hls.attachMedia(videoEl);
+          return;
+        }
+        if (videoEl.canPlayType('application/vnd.apple.mpegurl')) {
+          videoEl.src = hlsUrl;
+          state.answerReceivedAt = performance.now();
+          videoEl.play().catch(error => scheduleRetry(error, null, attempt));
+          startPlaybackFrameCounter(attempt);
+          startFrameWatchdog(attempt, null);
+          return;
+        }
+        console.warn('Hls.js is unavailable; falling back to local WHEP playback.');
+      }
+
       let peer;
       try {
         peer = new RTCPeerConnection({
-          iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+          // Localhost playback should not wait for an external STUN service;
+          // host candidates are sufficient when browser and MediaMTX share PC.
+          iceServers: isLocalBackend ? [] : [{ urls: 'stun:stun.l.google.com:19302' }],
         });
         state.pc = peer;
         peer.addTransceiver('video', { direction: 'recvonly' });
@@ -434,18 +494,44 @@ const MonitoringView = window.MonitoringView = (() => {
           });
         }
 
-        const fallbackPath = `/api/mediamtx/live/${encodeURIComponent(busId.toLowerCase().replace(/[^a-z0-9_-]/g, ''))}/whep`;
-        const endpoint = new URL(streamUrl || fallbackPath, DataLayer.BACKEND_URL);
-        const response = await fetch(endpoint, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/sdp' },
-          body: peer.localDescription.sdp,
-        });
-        if (!response.ok) {
-          throw new Error(`MediaMTX WHEP request failed (${response.status}): ${await response.text()}`);
+        const fallbackPath = `/api/mediamtx/live/${encodeURIComponent(mediaPath)}/whep`;
+        const proxyEndpoint = new URL(streamUrl || fallbackPath, DataLayer.BACKEND_URL);
+        const endpoints = [proxyEndpoint];
+        if (isLocalBackend) {
+          // For a local deployment, let the browser negotiate directly with
+          // the MediaMTX process. This avoids proxy/CORS issues on the WHEP
+          // Location header while keeping the API proxy as a fallback.
+          endpoints.unshift(new URL(`/live/${encodeURIComponent(mediaPath)}/whep`, 'http://127.0.0.1:8889'));
         }
-        const location = response.headers.get('Location');
-        if (!location) throw new Error('MediaMTX WHEP response omitted its session URL.');
+
+        let endpoint = null;
+        let response = null;
+        let location = null;
+        let lastRequestError = null;
+        for (const candidate of endpoints) {
+          try {
+            const candidateResponse = await fetch(candidate, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/sdp' },
+              body: peer.localDescription.sdp,
+              signal: AbortSignal.timeout(10000),
+            });
+            if (!candidateResponse.ok) {
+              throw new Error(`MediaMTX WHEP request failed (${candidateResponse.status}): ${await candidateResponse.text()}`);
+            }
+            const candidateLocation = candidateResponse.headers.get('Location');
+            if (!candidateLocation) {
+              throw new Error('MediaMTX WHEP response omitted its session URL.');
+            }
+            endpoint = candidate;
+            response = candidateResponse;
+            location = candidateLocation;
+            break;
+          } catch (error) {
+            lastRequestError = error;
+          }
+        }
+        if (!response || !endpoint || !location) throw lastRequestError || new Error('Could not reach MediaMTX WHEP.');
         const sessionUrl = new URL(location, endpoint).toString();
         if (state.cancelled || attempt !== state.attempt) {
           fetch(sessionUrl, { method: 'DELETE', keepalive: true }).catch(() => {});
@@ -459,57 +545,65 @@ const MonitoringView = window.MonitoringView = (() => {
         if (state.cancelled || attempt !== state.attempt) return;
         delete videoEl.dataset.streamError;
         state.answerReceivedAt = performance.now();
-        state.frameWatchdogTimer = setInterval(() => {
-          if (state.cancelled || attempt !== state.attempt) return;
-          const lastFrameAt = state.hasReceivedVideoFrame
-            ? state.lastVideoFrameAt
-            : state.answerReceivedAt;
-          if (performance.now() - lastFrameAt >= 8000) {
-            scheduleRetry(
-              new Error(state.hasReceivedVideoFrame
-                ? 'Video playback stopped receiving frames.'
-                : 'No video frames arrived after WHEP connected.'),
-              peer,
-              attempt,
-            );
-          }
-        }, 2000);
-
-        if (typeof videoEl.requestVideoFrameCallback === 'function') {
-          let frameCount = 0;
-          let windowStart = performance.now();
-          const countVideoFrame = now => {
-            if (state.cancelled || attempt !== state.attempt) return;
-            state.hasReceivedVideoFrame = true;
-            state.lastVideoFrameAt = now;
-            state.retryDelay = 1000;
-            setTileStatus('');
-            frameCount += 1;
-            const elapsed = now - windowStart;
-            if (elapsed >= 1000) {
-              state.playFps = frameCount * 1000 / elapsed;
-              frameCount = 0;
-              windowStart = now;
-            }
-            videoEl.requestVideoFrameCallback(countVideoFrame);
-          };
-          videoEl.requestVideoFrameCallback(countVideoFrame);
-        } else {
-          let previousFrames = 0;
-          state.fpsTimer = setInterval(() => {
-            const frames = videoEl.getVideoPlaybackQuality?.().totalVideoFrames || 0;
-            state.playFps = frames - previousFrames;
-            if (frames > previousFrames) {
-              state.hasReceivedVideoFrame = true;
-              state.lastVideoFrameAt = performance.now();
-              state.retryDelay = 1000;
-              setTileStatus('');
-            }
-            previousFrames = frames;
-          }, 1000);
-        }
+        startPlaybackFrameCounter(attempt);
+        startFrameWatchdog(attempt, peer);
       } catch (error) {
         scheduleRetry(error, peer, attempt);
+      }
+    };
+
+    const startFrameWatchdog = (attempt, peer) => {
+      if (state.frameWatchdogTimer) clearInterval(state.frameWatchdogTimer);
+      state.frameWatchdogTimer = setInterval(() => {
+        if (state.cancelled || attempt !== state.attempt) return;
+        const lastFrameAt = state.hasReceivedVideoFrame
+          ? state.lastVideoFrameAt
+          : state.answerReceivedAt;
+        if (lastFrameAt && performance.now() - lastFrameAt >= 8000) {
+          scheduleRetry(
+            new Error(state.hasReceivedVideoFrame
+              ? 'Video playback stopped receiving frames.'
+              : 'No video frames arrived after the playback handshake.'),
+            peer,
+            attempt,
+          );
+        }
+      }, 2000);
+    };
+
+    const startPlaybackFrameCounter = attempt => {
+      if (typeof videoEl.requestVideoFrameCallback === 'function') {
+        let frameCount = 0;
+        let windowStart = performance.now();
+        const countVideoFrame = now => {
+          if (state.cancelled || attempt !== state.attempt) return;
+          state.hasReceivedVideoFrame = true;
+          state.lastVideoFrameAt = now;
+          state.retryDelay = 1000;
+          setTileStatus('');
+          frameCount += 1;
+          const elapsed = now - windowStart;
+          if (elapsed >= 1000) {
+            state.playFps = frameCount * 1000 / elapsed;
+            frameCount = 0;
+            windowStart = now;
+          }
+          videoEl.requestVideoFrameCallback(countVideoFrame);
+        };
+        videoEl.requestVideoFrameCallback(countVideoFrame);
+      } else {
+        let previousFrames = 0;
+        state.fpsTimer = setInterval(() => {
+          const frames = videoEl.getVideoPlaybackQuality?.().totalVideoFrames || 0;
+          state.playFps = frames - previousFrames;
+          if (frames > previousFrames) {
+            state.hasReceivedVideoFrame = true;
+            state.lastVideoFrameAt = performance.now();
+            state.retryDelay = 1000;
+            setTileStatus('');
+          }
+          previousFrames = frames;
+        }, 1000);
       }
     };
 
